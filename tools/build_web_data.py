@@ -65,6 +65,13 @@ F_STEPFREE_BLOCKED, F_BRIDGE_TUNNEL = 1, 2
 MAX_TRANSFER_M = 400   # footpaths between stops are precomputed up to this walking distance
 MAX_SNAP_M = 300       # a stop further than this from the walk network can't be reached on foot
 SHAPE_TOLERANCE_M = 3  # Douglas-Peucker tolerance for transit line shapes
+# Step-free access to U-Bahn platforms. Wiener Linien states that all 109 U-Bahn station buildings have lifts
+# (https://www.wienerlinien.at/barrierefreiheit), but OSM doesn't always connect a platform's footways to its lift.
+# For step-free routing, such a platform gets an assumed lift link to the nearest point of the step-free network.
+LIFT_LINK_MAX_M = 150  # look this far (horizontally) for the station's step-free network
+LIFT_PENALTY_S = 90    # waiting for and riding the lift
+WALK_SPEED = 1.39      # m/s, as in the page
+GAPS_CSV = ROOT / 'data' / 'step_free_gaps.csv'  # U-Bahn platforms OSM doesn't connect step-free: an OSM review list
 
 
 def is_ped(t): return t.get('highway') in PED
@@ -198,7 +205,8 @@ def build_walk(city_path):
         ele[a:b] = ele[a] + (ele[b - 1] - ele[a]) * cum / (cum[-1] or 1)
     ele_dm = np.where(np.isnan(ele), -32768, np.round(ele * 10)).astype(np.int16)
 
-    walk = dict(lat=lat, lon=lon, off=off, wnodes=wnodes, flags=flags)
+    walk = dict(lat=lat, lon=lon, off=off, wnodes=wnodes, flags=flags, way_ids=ids, node_ids=list(node_idx),
+                way_tags=[w.get('tags', {}) for w in ways])
     header = {
         'kind': 'walk', 'format': 1, 'cats': CATS, 'tagKeys': TAG_KEYS, 'strings': S.list,
         'osm_timestamp': d.get('osm3s', {}).get('timestamp_osm_base'),
@@ -285,6 +293,48 @@ def rdp(xy, tol, force=()):
     return np.nonzero(keep)[0]
 
 
+def write_gaps(gaps, used, slat, slon, stn_names, stop_station, S, stop_node, stop_node_sf, stop_lines, walk, lab_sf, main_sf):
+    """OSM review list: U-Bahn platforms whose footways reach the rest of the network only by stairs or escalators.
+    Each row names the cut-off piece of network the platform snapped to and the nearest same-level footway that does
+    reach the street step-free, i.e. where a connection (often to a lift landing) is probably missing in OSM."""
+    lab_main = lab_sf[main_sf[0]]
+    flat_level = collections.defaultdict(set)  # node -> levels of the flat (non-stairs) ways through it
+    for w, t in enumerate(walk['way_tags']):
+        L = t.get('level')
+        if L and ';' not in L and t.get('highway') != 'steps':
+            for n in walk['wnodes'][walk['off'][w]:walk['off'][w + 1]]: flat_level[int(n)].add(L)
+    node_ways = collections.defaultdict(set)
+    for w in range(len(walk['way_ids'])):
+        for n in walk['wnodes'][walk['off'][w]:walk['off'][w + 1]]: node_ways[int(n)].add(w)
+    k0 = math.cos(math.radians(48.2))
+    mlat, mlon = walk['lat'][main_sf], walk['lon'][main_sf]
+    rows = []
+    for i, link_m in gaps:
+        n = stop_node[i]
+        frag = np.nonzero(lab_sf == lab_sf[n])[0]
+        frag_ways = sorted({walk['way_ids'][w] for c in frag for w in node_ways[int(c)]})
+        levels = sorted(set().union(*(flat_level[int(c)] for c in frag)))
+        best = (np.inf, None)
+        for c in frag:  # nearest step-free-connected node on one of the fragment's levels
+            d = np.hypot((mlat - walk['lat'][c]) * 111320, (mlon - walk['lon'][c]) * 111320 * k0)
+            for k in np.nonzero(d < 60)[0]:
+                if flat_level[int(main_sf[k])] & set(levels) and d[k] < best[0]: best = (d[k], int(main_sf[k]))
+        rows.append({
+            'station': S.list[stn_names[stop_station[i]]], 'gtfs_stop_id': used[i], 'lines': ' '.join(sorted(stop_lines[i])),
+            'lat': f'{slat[i]:.6f}', 'lon': f'{slon[i]:.6f}', 'platform_levels': ' '.join(levels),
+            'cut_off_nodes': len(frag), 'cut_off_way_ids': ' '.join(map(str, frag_ways)),
+            'nearest_same_level_connected_m': '' if best[1] is None else round(best[0], 1),
+            'nearest_same_level_connected_node': '' if best[1] is None else walk['node_ids'][best[1]],
+            'assumed_lift_link_m': '' if link_m is None else round(link_m, 1),
+            'osm_map': f'https://www.openstreetmap.org/#map=20/{slat[i]:.6f}/{slon[i]:.6f}',
+            'josm_load': ('http://127.0.0.1:8111/load_object?objects=' + ','.join(f'w{w}' for w in frag_ways[:50])),
+        })
+    rows.sort(key=lambda r: (r['station'], r['gtfs_stop_id']))
+    with open(GAPS_CSV, 'w', newline='') as f:
+        wr = csv.DictWriter(f, fieldnames=list(rows[0]) if rows else ['station'])
+        wr.writeheader(); wr.writerows(rows)
+
+
 def build_transit(gtfs_path, walk):
     import pandas as pd
     print('Transit from', gtfs_path)
@@ -360,11 +410,38 @@ def build_transit(gtfs_path, walk):
     stop_node = np.where(dist <= MAX_SNAP_M, main[nn], -1).astype(np.int32)
     print(f'  {len(used):,} stops in {len(stations):,} stations; {np.sum(stop_node < 0)} are more than {MAX_SNAP_M} m from the walk network')
 
+    # ---- step-free: which stops OSM connects without stairs, and assumed lift links for U-Bahn platforms ----
+    stop_types = collections.defaultdict(set)
+    route_type = {tid: int(routes[trips[tid]['route_id']]['route_type']) for tid in want}
+    for tid, sid in zip(st.trip_id.to_numpy(), st.stop_id.to_numpy()): stop_types[sidx[sid]].add(route_type[tid])
+    stop_lines = collections.defaultdict(set)
+    for tid, sid in zip(st.trip_id.to_numpy(), st.stop_id.to_numpy()): stop_lines[sidx[sid]].add(routes[trips[tid]['route_id']]['route_short_name'])
+    G_sf = walk_matrix(walk, True)
+    _, lab_sf = connected_components(G_sf, directed=False)
+    main_sf = np.nonzero(lab_sf == np.bincount(lab_sf).argmax())[0]
+    reach_sf = (stop_node >= 0) & (lab_sf[np.maximum(stop_node, 0)] == lab_sf[main_sf[0]])
+    stop_node_sf = np.where(reach_sf, stop_node, -1).astype(np.int32)
+    stop_lift_s = np.zeros(len(used), np.uint16)  # seconds of the assumed lift link (0 = none)
+    ubahn = np.array([1 in stop_types[i] for i in range(len(used))])
+    tree_sf = cKDTree(proj(walk['lat'][main_sf], walk['lon'][main_sf]))
+    gaps = []
+    for i in np.nonzero(ubahn & ~reach_sf & (stop_node >= 0))[0]:
+        d, k = tree_sf.query(proj(slat[i:i + 1], slon[i:i + 1]))
+        linked = d[0] <= LIFT_LINK_MAX_M
+        if linked:
+            stop_node_sf[i] = main_sf[k[0]]
+            stop_lift_s[i] = round(d[0] / WALK_SPEED + LIFT_PENALTY_S)
+        gaps.append((i, d[0] if linked else None))
+    n_ub = int(ubahn.sum())
+    print(f'  step-free in OSM: {n_ub - len(gaps)} of {n_ub} U-Bahn platforms; assumed lift links for '
+          f'{sum(g[1] is not None for g in gaps)} (see {GAPS_CSV.relative_to(ROOT)})')
+    write_gaps(gaps, used, slat, slon, stn_names, stop_station, S, stop_node, stop_node_sf, stop_lines, walk, lab_sf, main_sf)
+
     # ---- footpaths between stops, on the real walk network, with and without stairs ----
-    def footpaths(G):
-        nodes = np.unique(stop_node[stop_node >= 0])
+    def footpaths(G, node_of, extra_m=None):
+        nodes = np.unique(node_of[node_of >= 0])
         at_node = collections.defaultdict(list)
-        for i, n in enumerate(stop_node):
+        for i, n in enumerate(node_of):
             if n >= 0: at_node[n].append(i)
         out = {}
         for b in range(0, len(nodes), 32):
@@ -373,16 +450,17 @@ def build_transit(gtfs_path, walk):
             for r, c in zip(*np.nonzero(np.isfinite(sub))):
                 for i in at_node[nodes[b + r]]:
                     for j in at_node[nodes[c]]:
-                        if i != j: out[(i, j)] = sub[r, c]
+                        if i != j: out[(i, j)] = sub[r, c] + (extra_m[i] + extra_m[j] if extra_m is not None else 0)
         return out
-    fp = footpaths(A)
-    fp_sf = footpaths(walk_matrix(walk, True))
-    pairs = sorted(fp)
+    fp = footpaths(A, stop_node)
+    # Assumed lift links count as walking distance in the step-free transfers (the page divides by walking speed).
+    fp_sf = footpaths(G_sf, stop_node_sf, stop_lift_s.astype(float) * WALK_SPEED)
+    pairs = sorted(set(fp) | set(fp_sf))
     fp_off = np.zeros(len(used) + 1, np.uint32)
     for i, _ in pairs: fp_off[i + 1] += 1
     fp_off = np.cumsum(fp_off).astype(np.uint32)
     fp_to = np.array([j for _, j in pairs], np.uint16)
-    fp_d = np.array([min(65534, round(fp[p])) for p in pairs], np.uint16)
+    fp_d = np.array([min(65534, round(fp[p])) if p in fp else 65535 for p in pairs], np.uint16)
     fp_dsf = np.array([min(65534, round(fp_sf[p])) if p in fp_sf else 65535 for p in pairs], np.uint16)
     print(f'  {len(pairs):,} transfer footpaths up to {MAX_TRANSFER_M} m ({int(np.sum(fp_dsf == 65535)):,} need stairs)')
 
@@ -447,7 +525,7 @@ def build_transit(gtfs_path, walk):
 
     arrays = {
         'stopLat': np.round(slat * 1e7).astype(np.int32), 'stopLon': np.round(slon * 1e7).astype(np.int32),
-        'stopStation': stop_station, 'stopNode': stop_node,
+        'stopStation': stop_station, 'stopNode': stop_node, 'stopNodeStepFree': stop_node_sf, 'stopLiftSecs': stop_lift_s,
         'stationName': np.array(stn_names, np.uint32),
         'stationLat': np.round(np.array(stn_lat) * 1e7).astype(np.int32), 'stationLon': np.round(np.array(stn_lon) * 1e7).astype(np.int32),
         'fpOff': fp_off, 'fpTo': fp_to, 'fpDist': fp_d, 'fpDistStepFree': fp_dsf,
@@ -482,7 +560,7 @@ def build_transit(gtfs_path, walk):
         'kind': 'transit', 'format': 1, 'strings': S.list, 'lines': lines, 'agencies': agencies,
         'feed': {'url': GTFS_URL, 'from': first.isoformat(), 'to': last.isoformat(), 'license': 'CC BY 4.0, Wiener Linien'},
         'dayTypes': {t: {'date': d.isoformat(), 'trips': len(day_trips[t])} for t, (d, _) in ref.items()},
-        'maxTransferM': MAX_TRANSFER_M,
+        'maxTransferM': MAX_TRANSFER_M, 'liftPenaltyS': LIFT_PENALTY_S,
         'counts': {'stops': len(used), 'stations': len(stations), 'patterns': len(pats), 'profiles': len(profs), 'shapes': len(shapes)},
     }
     print(f'  {len(lines)} lines, {len(pats):,} patterns, {len(profs):,} time profiles, {len(shapes)} shapes')

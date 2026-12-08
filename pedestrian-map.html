@@ -688,8 +688,9 @@ async function transitRoute(a, b, opt, when) {
   const walk = walkPath(W, A.node, B.node, o);
   const acc = search(W, A.node, o, { limit: MAX_ACCESS }).g;
   const egr = search(W, B.node, o, { limit: MAX_ACCESS, reverse: true }).g;
+  // Step-free: some U-Bahn platforms are reached through an assumed lift link (see stopNodeOf), which adds its time.
   const stopTimes = g => Float64Array.from({ length: T.ns }, (_, s) => {
-    const n = T.a.stopNode[s], v = n >= 0 ? g[n] : Infinity;
+    const n = stopNodeOf(T, s, o), v = n >= 0 ? g[n] + (o.stepFree ? T.a.stopLiftSecs[s] : 0) : Infinity;
     return v <= MAX_ACCESS ? v : Infinity;
   });
   const C = connections(T, when.day);
@@ -698,6 +699,11 @@ async function transitRoute(a, b, opt, when) {
 }
 
 const stationName = (T, s) => T.h.strings[T.a.stationName[T.a.stopStation[s]]];
+// Where a stop joins the walk network. Wiener Linien says every U-Bahn station has lifts, but OSM doesn't connect some
+// platforms to them; for step-free routing those platforms join the station's step-free network through an assumed
+// lift link instead (stopLiftSecs > 0). Built by tools/build_web_data.py, which also lists them in data/step_free_gaps.csv.
+const stopNodeOf = (T, s, opt) => (opt.stepFree ? T.a.stopNodeStepFree : T.a.stopNode)[s];
+const assumesLift = (T, s, opt) => opt.stepFree && s >= 0 && T.a.stopLiftSecs[s] > 0;
 const stopLL = (T, s) => [T.a.stopLat[s] / 1e7, T.a.stopLon[s] / 1e7];
 const lineChip = l => `<span class="chip" style="background:${l.color};color:${l.text}">${escapeHtml(l.name)}</span>`;
 
@@ -845,17 +851,20 @@ const WALK_STYLE = { color: '#0b6ef3', weight: 6, opacity: 0.85 };
 
 function drawTransit({ W, T, A, B, walk, r, o }, when) {
   const legs = r.legs, a = T.a, day = when.day;
-  const items = [];
+  const items = [], lifts = new Set();
   let t = when.t;
   for (let n = 0; n < legs.length; n++) {
     const leg = legs[n];
     if (leg.kind === 'walk') {
-      const from = leg.fromStop < 0 ? A.node : a.stopNode[leg.fromStop], to = leg.toStop < 0 ? B.node : a.stopNode[leg.toStop];
+      const from = leg.fromStop < 0 ? A.node : stopNodeOf(T, leg.fromStop, o), to = leg.toStop < 0 ? B.node : stopNodeOf(T, leg.toStop, o);
       const p = from !== to && walkPath(W, from, to, o);
       if (p) addLine(p.path.map(i => [W.lat[i], W.lon[i]]), { ...WALK_STYLE, weight: 5, dashArray: '2 8', lineCap: 'round' });
-      if (leg.seconds >= 30 || leg.fromStop < 0 || leg.toStop < 0) {
+      const viaLift = [leg.fromStop, leg.toStop].filter(s => assumesLift(T, s, o));
+      for (const s of viaLift) lifts.add(stationName(T, s));
+      if (leg.seconds >= 30 || leg.fromStop < 0 || leg.toStop < 0 || viaLift.length) {
         const target = leg.toStop < 0 ? 'your destination' : escapeHtml(stationName(T, leg.toStop));
-        items.push(`<li>Walk ${mins(leg.seconds)} to ${target}${p ? ` <span class="muted">(${Math.round(p.meters)} m)</span>` : ''}</li>`);
+        items.push(`<li>Walk ${mins(leg.seconds)} to ${target}${p ? ` <span class="muted">(${Math.round(p.meters)} m)</span>` : ''}` +
+          `${viaLift.length ? '<br><span class="muted">using the station lift (assumed, see below)</span>' : ''}</li>`);
       }
       t += leg.seconds;
     } else {
@@ -879,7 +888,10 @@ function drawTransit({ W, T, A, B, walk, r, o }, when) {
     `<div class="muted">Leave ${hhmm(when.t)} · ${rides - 1 ? rides - 1 + ' change' + (rides > 2 ? 's' : '') : 'no changes'}` +
     `${walk ? ` · walking alone: ${mins(walk.seconds)}` : ''}</div><ol>${items.join('')}</ol>` +
     `<div class="muted">${when.holiday ? escapeHtml(holidayNote(when)) + ' ' : ''}Scheduled times for a typical ${DAY_LABEL[day]} (Wiener Linien timetable of ${T.h.dayTypes[day].date}), not live. ` +
-    `Wiener Linien only: S-Bahn and regional trains aren't included.${o.stepFree ? ' Step-free applies to the walking parts; the feed has no vehicle or platform accessibility data.' : ''}</div>`;
+    `Wiener Linien only: S-Bahn and regional trains aren't included.${o.stepFree ? ' Step-free applies to the walking parts; the feed has no vehicle or platform accessibility data.' : ''}` +
+    (lifts.size ? ` Assumes the lifts at ${[...lifts].map(escapeHtml).join(', ')}: Wiener Linien says every U-Bahn station has them, ` +
+      `but OpenStreetMap doesn't yet connect ${lifts.size > 1 ? 'these platforms' : 'this platform'} to a lift. Lifts can be out of service; check before you travel.` : '') +
+    '</div>';
   itinEl.hidden = false;
   return total;
 }
