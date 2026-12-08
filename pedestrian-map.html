@@ -47,6 +47,14 @@
   .deps { border-collapse: collapse; margin-top: 4px; }
   .deps td { padding: 1px 6px 1px 0; vertical-align: top; }
   .leaflet-popup-content { font-size: 13px; }
+  .choice { border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; margin: 5px 0; cursor: pointer; }
+  .choice:hover { border-color: var(--muted); }
+  .choice.sel { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+  .badge { font-size: 11px; font-weight: 700; color: var(--accent); text-transform: uppercase; letter-spacing: .02em; }
+  .prefrow { display: flex; gap: 4px; margin-bottom: 4px; }
+  .prefrow .pref { flex: 1; padding: 4px 6px; font-size: 12px; color: var(--fg); background: transparent; border: 1px solid var(--line); }
+  .prefrow .pref.active { color: #fff; background: var(--accent); border-color: var(--accent); }
+  .itin h3 { margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -58,6 +66,11 @@
     <select id="mode" aria-label="Travel mode" title="Walk only, or walk plus Wiener Linien U-Bahn, tram and bus">
       <option value="walk">Walk</option>
       <option value="transit">Walk + transit</option>
+    </select>
+    <select id="pref" aria-label="Preferred route" title="Which transit option to show first">
+      <option value="fastest">Fastest</option>
+      <option value="transfers">Fewest changes</option>
+      <option value="walking">Least walking</option>
     </select>
     <input id="when" type="datetime-local" aria-label="Leave at (Vienna time)" title="Leave at (Vienna time). Used for transit routes and station departures.">
     <button id="routeGo" type="submit">Route</button>
@@ -632,53 +645,97 @@ function connections(T, day) {
   return (T.conn[day] = C);
 }
 
-// Earliest arrival. access[s] / egress[s]: walking seconds origin→stop and stop→destination (Infinity if too far).
-function csa(T, C, t0, access, egress, walkOnly, opt) {
-  const ns = T.ns, a = T.a, fpd = opt.stepFree ? a.fpDistStepFree : a.fpDist;
-  const ready = new Float64Array(ns).fill(Infinity);  // earliest time we can board at this stop
-  const arrived = new Float64Array(ns).fill(Infinity); // earliest time a vehicle drops us here
-  const readyKind = new Uint8Array(ns), readyFrom = new Int32Array(ns).fill(-1); // 1 access, 2 vehicle here, 3 footpath from readyFrom
-  const alightC = new Int32Array(ns).fill(-1), boardC = new Int32Array(ns).fill(-1);
-  const tripBoard = new Int32Array(C.ntrips).fill(-1);
-  for (let s = 0; s < ns; s++) if (access[s] < Infinity) { ready[s] = t0 + access[s]; readyKind[s] = 1; }
-  let best = t0 + walkOnly, bestStop = -1;
+const MAX_RIDES = 5;      // vehicles per journey the search considers
+const WALK_AVERSE = 3;    // the least-walking search counts each minute of walking as this many
 
+// Round-based Connection Scan. Round k finds the earliest arrival using at most k vehicles, boarding only at stops
+// reached in round k-1, so the rounds give every useful trade-off between arrival time and number of changes.
+// access[s] / egress[s]: real walking seconds origin→stop and stop→destination (Infinity if too far). `wf` scales
+// every walk (access, transfers, egress) while searching, which makes the search prefer less walking; the journeys
+// it returns carry real times.
+function csaRounds(T, C, t0, access, egress, walkOnly, opt, wf = 1) {
+  const ns = T.ns, a = T.a, fpd = opt.stepFree ? a.fpDistStepFree : a.fpDist;
   let lo = 0, hi = C.n; // first connection departing at or after t0
   while (lo < hi) { const m = (lo + hi) >> 1; if (C.dep[m] < t0) lo = m + 1; else hi = m; }
-  for (let c = lo; c < C.n; c++) {
-    const dep = C.dep[c];
-    if (dep >= best || dep > t0 + HORIZON) break;
-    const k = C.trip[c];
-    if (tripBoard[k] < 0) { if (ready[C.from[c]] > dep) continue; tripBoard[k] = c; }
-    const s = C.to[c], t = C.arr[c];
-    if (t >= arrived[s]) continue;
-    arrived[s] = t; alightC[s] = c; boardC[s] = tripBoard[k];
-    if (t + egress[s] < best) { best = t + egress[s]; bestStop = s; }
-    if (t + CHANGE < ready[s]) { ready[s] = t + CHANGE; readyKind[s] = 2; }
-    for (let f = a.fpOff[s]; f < a.fpOff[s + 1]; f++) {
-      if (fpd[f] === 65535) continue;
-      const s2 = a.fpTo[f], t2 = t + fpd[f] / WALK_SPEED + CHANGE;
-      if (t2 < ready[s2]) { ready[s2] = t2; readyKind[s2] = 3; readyFrom[s2] = s; }
+  const R0 = { ready: new Float64Array(ns).fill(Infinity), kind: new Uint8Array(ns) }; // kind 1: walked from the origin
+  for (let s = 0; s < ns; s++) if (access[s] < Infinity) { R0.ready[s] = t0 + access[s] * wf; R0.kind[s] = 1; }
+  const rounds = [R0], found = [];
+  let bestSoFar = t0 + walkOnly * wf;
+  for (let k = 1; k <= MAX_RIDES; k++) {
+    const P = rounds[k - 1];
+    // kind: 0 = as in an earlier round, 2 = got off a vehicle here, 3 = walked here from `from` after getting off there
+    const R = { ready: P.ready.slice(), kind: new Uint8Array(ns), from: new Int32Array(ns).fill(-1),
+                alightC: new Int32Array(ns).fill(-1), boardC: new Int32Array(ns).fill(-1) };
+    const arrived = new Float64Array(ns).fill(Infinity), tripBoard = new Int32Array(C.ntrips).fill(-1);
+    let best = bestSoFar, bestStop = -1, improved = false;
+    for (let c = lo; c < C.n; c++) {
+      const dep = C.dep[c];
+      if (dep >= best || dep > t0 + HORIZON) break;
+      const trip = C.trip[c];
+      if (tripBoard[trip] < 0) { if (P.ready[C.from[c]] > dep) continue; tripBoard[trip] = c; }
+      const s = C.to[c], t = C.arr[c];
+      if (t >= arrived[s]) continue;
+      arrived[s] = t; R.alightC[s] = c; R.boardC[s] = tripBoard[trip];
+      if (t + egress[s] * wf < best) { best = t + egress[s] * wf; bestStop = s; }
+      if (t + CHANGE < R.ready[s]) { R.ready[s] = t + CHANGE; R.kind[s] = 2; improved = true; }
+      for (let f = a.fpOff[s]; f < a.fpOff[s + 1]; f++) {
+        if (fpd[f] === 65535) continue;
+        const s2 = a.fpTo[f], t2 = t + fpd[f] / WALK_SPEED * wf + CHANGE;
+        if (t2 < R.ready[s2]) { R.ready[s2] = t2; R.kind[s2] = 3; R.from[s2] = s; improved = true; }
+      }
     }
+    rounds.push(R);
+    if (bestStop >= 0) { found.push(journey(T, C, rounds, k, bestStop, access, egress, fpd)); bestSoFar = best; }
+    if (!improved) break; // nothing new to board from, so more rounds can't help
   }
-  if (bestStop < 0) return null;
+  return found;
+}
 
-  // Walk the pointers back from the last stop: ride legs, with transfer walks between them, then the access walk.
-  const legs = [{ kind: 'walk', fromStop: bestStop, toStop: -1, seconds: egress[bestStop] }];
-  for (let s = bestStop, guard = 0; guard < 30; guard++) {
-    const ca = alightC[s], cb = boardC[s];
-    legs.push({ kind: 'ride', trip: C.trip[ca], from: C.from[cb], to: s, i: C.seq[cb], j: C.seq[ca] + 1, dep: C.dep[cb], arr: C.arr[ca] });
-    const b = C.from[cb];
-    if (readyKind[b] === 1) { legs.push({ kind: 'walk', fromStop: -1, toStop: b, seconds: access[b] }); break; }
-    if (readyKind[b] === 3) {
-      const f0 = readyFrom[b];
+// Follow round k's pointers back from the last stop: ride legs, the walks between them, and the walk from the origin.
+function journey(T, C, rounds, k, last, access, egress, fpd) {
+  const a = T.a, legs = [{ kind: 'walk', fromStop: last, toStop: -1, seconds: egress[last] }];
+  for (let s = last, r = k; r > 0;) {
+    const R = rounds[r], ca = R.alightC[s], cb = R.boardC[s], b = C.from[cb];
+    legs.push({ kind: 'ride', trip: C.trip[ca], from: b, to: s, i: C.seq[cb], j: C.seq[ca] + 1, dep: C.dep[cb], arr: C.arr[ca] });
+    r--;
+    while (r > 0 && rounds[r].kind[b] === 0) r--; // the round in which we became ready at the boarding stop
+    if (r === 0) { legs.push({ kind: 'walk', fromStop: -1, toStop: b, seconds: access[b] }); break; }
+    if (rounds[r].kind[b] === 3) {
+      const f0 = rounds[r].from[b];
       let d = 0; for (let f = a.fpOff[f0]; f < a.fpOff[f0 + 1]; f++) if (a.fpTo[f] === b) d = fpd[f];
       legs.push({ kind: 'walk', fromStop: f0, toStop: b, seconds: d / WALK_SPEED });
       s = f0;
     } else s = b; // changed vehicles at the same stop
   }
   legs.reverse();
-  return { legs, arrive: best };
+  const rides = legs.filter(l => l.kind === 'ride');
+  return {
+    kind: 'transit', legs, rides: rides.length,
+    leave: rides[0].dep - legs[0].seconds, arrive: rides[rides.length - 1].arr + egress[last],
+    walkSec: legs.reduce((n, l) => n + (l.kind === 'walk' ? l.seconds : 0), 0),
+    sig: rides.map(l => `${l.trip}:${l.i}-${l.j}`).join('|'),
+  };
+}
+
+const PREFS = {
+  fastest:   { label: 'Fastest',          key: o => [o.arrive, o.changes, o.walkSec] },
+  // Walking alone has no changes, but it only wins "fewest changes" if it's nearly as quick as riding (see paretoOptions).
+  transfers: { label: 'Fewest changes',   key: o => [o.slowWalk ? 1 : 0, o.changes, o.arrive, o.walkSec] },
+  walking:   { label: 'Least walking',    key: o => [o.walkSec, o.arrive, o.changes] },
+};
+const byKey = f => (x, y) => { const a = f(x), b = f(y); for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i]; return 0; };
+
+// Keep only real trade-offs: drop an option if another is no later, has no more changes and no more walking
+// (with a minute of slack on time and two on walking, so near-duplicates don't crowd the list).
+function paretoOptions(opts) {
+  for (const o of opts) o.changes = Math.max(0, o.rides - 1);
+  const dominated = (x, y) => y !== x && y.arrive <= x.arrive + 60 && y.changes <= x.changes && y.walkSec <= x.walkSec + 120 &&
+    (y.arrive < x.arrive - 60 || y.changes < x.changes || y.walkSec < x.walkSec - 120);
+  const uniq = [...new Map(opts.map(o => [o.sig, o])).values()];
+  const kept = uniq.filter(x => !uniq.some(y => dominated(x, y)));
+  const firstRide = Math.min(...kept.filter(o => o.kind === 'transit').map(o => o.arrive));
+  for (const o of kept) o.slowWalk = o.kind === 'walk' && o.arrive > firstRide + 600; // 10+ min slower than riding
+  return kept;
 }
 
 async function transitRoute(a, b, opt, when) {
@@ -693,9 +750,11 @@ async function transitRoute(a, b, opt, when) {
     const n = stopNodeOf(T, s, o), v = n >= 0 ? g[n] + (o.stepFree ? T.a.stopLiftSecs[s] : 0) : Infinity;
     return v <= MAX_ACCESS ? v : Infinity;
   });
-  const C = connections(T, when.day);
-  const r = csa(T, C, when.t, stopTimes(acc), stopTimes(egr), walk ? walk.seconds : Infinity, o);
-  return { W, T, A, B, walk, r, o };
+  const C = connections(T, when.day), access = stopTimes(acc), egress = stopTimes(egr), w = walk ? walk.seconds : Infinity;
+  const options = [...csaRounds(T, C, when.t, access, egress, w, o), ...csaRounds(T, C, when.t, access, egress, w, o, WALK_AVERSE)];
+  if (walk) options.push({ kind: 'walk', path: walk.path, meters: walk.meters, rides: 0, leave: when.t,
+                           arrive: when.t + walk.seconds, walkSec: walk.seconds, sig: 'walk' });
+  return { W, T, A, B, walk, o, options: paretoOptions(options) };
 }
 
 const stationName = (T, s) => T.h.strings[T.a.stationName[T.a.stopStation[s]]];
@@ -774,7 +833,10 @@ function stationPopup(T, k, stops) {
 /* ---------- 10. Origin / destination: search boxes first, map clicks as an option ---------- */
 const fromEl = document.getElementById('from'), toEl = document.getElementById('to');
 const optSteps = document.getElementById('optSteps'), optHills = document.getElementById('optHills');
-const modeEl = document.getElementById('mode'), whenEl = document.getElementById('when');
+const modeEl = document.getElementById('mode'), whenEl = document.getElementById('when'), prefEl = document.getElementById('pref');
+// The preference only matters for transit; hide it when walking.
+const syncPref = () => { prefEl.hidden = modeEl.value !== 'transit'; };
+modeEl.addEventListener('change', syncPref); syncPref();
 whenEl.value = viennaNow();
 const inputOf = which => (which === 'A' ? fromEl : toEl);
 const pts = { A: null, B: null }, markers = {};
@@ -849,12 +911,16 @@ async function resolve(which) {
 const addLine = (latlngs, style) => { const l = L.polyline(latlngs, { pane: 'routes', ...style }).addTo(routeLayer); routeLines.push(l); return l; };
 const WALK_STYLE = { color: '#0b6ef3', weight: 6, opacity: 0.85 };
 
-function drawTransit({ W, T, A, B, walk, r, o }, when) {
-  const legs = r.legs, a = T.a, day = when.day;
+// Draw one option on the map and return its step list (HTML) and the stations whose lifts it assumes.
+function drawOption(res, opt, when) {
+  const { W, T, A, B, o } = res, a = T.a, day = when.day;
+  if (opt.kind === 'walk') {
+    addLine(opt.path.map(i => [W.lat[i], W.lon[i]]), WALK_STYLE);
+    return { steps: `<li>Walk all the way: ${(opt.meters / 1000).toFixed(2)} km, ${mins(opt.walkSec)}</li>`, lifts: new Set() };
+  }
   const items = [], lifts = new Set();
-  let t = when.t;
-  for (let n = 0; n < legs.length; n++) {
-    const leg = legs[n];
+  let t = opt.leave;
+  for (const leg of opt.legs) {
     if (leg.kind === 'walk') {
       const from = leg.fromStop < 0 ? A.node : stopNodeOf(T, leg.fromStop, o), to = leg.toStop < 0 ? B.node : stopNodeOf(T, leg.toStop, o);
       const p = from !== to && walkPath(W, from, to, o);
@@ -883,17 +949,58 @@ function drawTransit({ W, T, A, B, walk, r, o }, when) {
       t = leg.arr;
     }
   }
-  const rides = legs.filter(l => l.kind === 'ride').length, total = r.arrive - when.t;
-  itinEl.innerHTML = `<h3>${mins(total)} · arrive ${hhmm(r.arrive)}</h3>` +
-    `<div class="muted">Leave ${hhmm(when.t)} · ${rides - 1 ? rides - 1 + ' change' + (rides > 2 ? 's' : '') : 'no changes'}` +
-    `${walk ? ` · walking alone: ${mins(walk.seconds)}` : ''}</div><ol>${items.join('')}</ol>` +
+  return { steps: items.join(''), lifts };
+}
+
+const changesText = n => (n ? `${n} change${n > 1 ? 's' : ''}` : 'no changes');
+function optionChips(T, opt, day) {
+  if (opt.kind === 'walk') return '<span class="muted">Walk only</span>';
+  return opt.legs.filter(l => l.kind === 'ride')
+    .map(l => lineChip(T.h.lines[T.a.patLine[T.a[`trip_${day}_pat`][l.trip]]])).join(' <span class="muted">›</span> ');
+}
+
+// The options panel: one card per option (best first, by the chosen preference), the chosen option's steps below.
+function showOptions(res, when, pref, index = 0) {
+  const { T, o } = res, day = when.day;
+  const opts = [...res.options].sort(byKey(PREFS[pref].key));
+  const best = k => opts.reduce((m, x) => (byKey(PREFS[k].key)(x, m) < 0 ? x : m));
+  const badges = new Map();
+  for (const k in PREFS) { const b = best(k); badges.set(b, [...(badges.get(b) || []), PREFS[k].label]); }
+  const sel = opts[Math.min(index, opts.length - 1)];
+  clearRouteLine();
+  const { steps, lifts } = drawOption(res, sel, when);
+  const cards = opts.map((x, i) =>
+    `<div class="choice${x === sel ? ' sel' : ''}" data-i="${i}" role="button" tabindex="0">` +
+    `${(badges.get(x) || []).map(b => `<span class="badge">${b}</span>`).join(' ')}` +
+    `<div><b>${hhmm(x.leave)}–${hhmm(x.arrive)}</b> · ${mins(x.arrive - x.leave)}</div>` +
+    `<div>${optionChips(T, x, day)}</div>` +
+    `<div class="muted">${x.kind === 'walk' ? '' : changesText(x.changes) + ' · '}${mins(x.walkSec)} walking</div></div>`).join('');
+  itinEl.innerHTML =
+    `<div class="prefrow">${Object.entries(PREFS).map(([k, v]) =>
+      `<button type="button" class="pref${k === pref ? ' active' : ''}" data-pref="${k}">${v.label}</button>`).join('')}</div>` +
+    `<div class="muted">${opts.length} option${opts.length > 1 ? 's' : ''} leaving after ${hhmm(when.t)}</div>${cards}` +
+    `<h3>${hhmm(sel.leave)}–${hhmm(sel.arrive)} · ${mins(sel.arrive - sel.leave)}</h3><ol>${steps}</ol>` +
     `<div class="muted">${when.holiday ? escapeHtml(holidayNote(when)) + ' ' : ''}Scheduled times for a typical ${DAY_LABEL[day]} (Wiener Linien timetable of ${T.h.dayTypes[day].date}), not live. ` +
     `Wiener Linien only: S-Bahn and regional trains aren't included.${o.stepFree ? ' Step-free applies to the walking parts; the feed has no vehicle or platform accessibility data.' : ''}` +
     (lifts.size ? ` Assumes the lifts at ${[...lifts].map(escapeHtml).join(', ')}: Wiener Linien says every U-Bahn station has them, ` +
       `but OpenStreetMap doesn't yet connect ${lifts.size > 1 ? 'these platforms' : 'this platform'} to a lift. Lifts can be out of service; check before you travel.` : '') +
     '</div>';
   itinEl.hidden = false;
-  return total;
+  const n = opts.length, flags = [o.stepFree && 'step-free', o.hills && 'hill-aware'].filter(Boolean).join(', ');
+  statusEl.textContent = `${n} option${n > 1 ? 's' : ''}; showing ${sel === opts[0] ? PREFS[pref].label.toLowerCase() : 'your pick'}: ` +
+    `${mins(sel.arrive - sel.leave)}, arriving ${hhmm(sel.arrive)}${sel.kind === 'walk' ? ' on foot' : ''}` +
+    `${flags ? ' (' + flags + ')' : ''}.${n > 1 ? ' Pick another option in the panel.' : ''}` + (when.holiday ? ' ' + holidayNote(when) : '');
+  itinEl.querySelectorAll('.choice').forEach(el => {
+    const pick = () => showOptions(res, when, pref, +el.dataset.i);
+    el.addEventListener('click', pick);
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
+  });
+  itinEl.querySelectorAll('.pref').forEach(el => el.addEventListener('click', () => {
+    prefEl.value = el.dataset.pref;
+    showOptions(res, when, el.dataset.pref, 0);
+    map.fitBounds(L.featureGroup(routeLines).getBounds(), { padding: [50, 50] });
+  }));
+  return sel;
 }
 
 async function doRoute() {
@@ -906,20 +1013,10 @@ async function doRoute() {
       setBusy(true, 'Loading the network and timetable, then routing…');
       const when = parseWhen(whenEl.value);
       const res = await transitRoute(a, b, opt, when);
-      clearRouteLine();
-      if (!res.r) {
-        if (!res.walk) throw new Error('No walking or transit connection found between these points.');
-        addLine(res.walk.path.map(i => [res.W.lat[i], res.W.lon[i]]), WALK_STYLE);
-        map.fitBounds(routeLines[0].getBounds(), { padding: [50, 50] });
-        setBusy(false, `Walking is fastest: ${(res.walk.meters / 1000).toFixed(2)} km, about ${mins(res.walk.seconds)}` +
-          `${flags ? ' (' + flags + ')' : ''}. No transit connection beats it at ${hhmm(when.t)} on a typical ${DAY_LABEL[when.day]}.` +
-          (when.holiday ? ' ' + holidayNote(when) : ''));
-        return;
-      }
-      const total = drawTransit(res, when);
+      if (!res.options.length) throw new Error('No walking or transit connection found between these points.');
+      showOptions(res, when, prefEl.value);
       map.fitBounds(L.featureGroup(routeLines).getBounds(), { padding: [50, 50] });
-      setBusy(false, `Walk + transit: ${mins(total)}, arriving ${hhmm(res.r.arrive)}${flags ? ' (' + flags + ')' : ''}. See the panel for the steps.` +
-        (when.holiday ? ' ' + holidayNote(when) : ''));
+      setBusy(false, statusEl.textContent);
       return;
     }
     setBusy(true, 'Loading the walkable network and routing…');
@@ -933,7 +1030,7 @@ async function doRoute() {
   }
 }
 
-for (const el of [optSteps, optHills, modeEl, whenEl]) el.addEventListener('change', () => { if (pts.A && pts.B) doRoute(); });
+for (const el of [optSteps, optHills, modeEl, whenEl, prefEl]) el.addEventListener('change', () => { if (pts.A && pts.B) doRoute(); });
 
 document.getElementById('routeForm').addEventListener('submit', e => { e.preventDefault(); doRoute(); });
 
