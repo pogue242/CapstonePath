@@ -5,3 +5,5 @@ data/web/
 # downloaded GTFS feed and elevation tiles
 data/cache/
 tools/__pycache__/
+__pycache__/
+*.pyc
