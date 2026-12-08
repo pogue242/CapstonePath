@@ -3,7 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pedestrian paths · OpenStreetMap + Leaflet</title>
+<title>Pedestrian paths and transit in Vienna · OpenStreetMap + Wiener Linien</title>
+<meta name="description" content="Walking and transit routing on Vienna's full pedestrian network: footways, passages, stairs, step-free and hill-aware routes, plus U-Bahn, tram and bus timetables.">
+<!-- The map data (data/web/) is compiled by tools/build_web_data.py; don't edit it by hand. -->
 <link rel="stylesheet" href="vendor/leaflet.css">
 <style>
   :root {
@@ -16,23 +18,35 @@
   html, body { height: 100%; margin: 0; }
   body { font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); display: flex; flex-direction: column; }
   header { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); }
-  #routeForm { flex: 3 1 560px; max-width: 820px; flex-wrap: wrap; }
+  #routeForm { flex: 3 1 560px; max-width: 980px; flex-wrap: wrap; }
   #routeForm input[type=text] { flex: 1 1 170px; min-width: 0; }
   form { display: flex; gap: 6px; flex: 1 1 280px; max-width: 480px; }
-  input[type=text] { flex: 1; padding: 8px 10px; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+  input[type=text], input[type=datetime-local], select { padding: 8px 10px; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+  input[type=text] { flex: 1; }
   button { padding: 8px 12px; font: inherit; color: #fff; background: var(--accent); border: 0; border-radius: 6px; cursor: pointer; }
   button.secondary { color: var(--fg); background: transparent; border: 1px solid var(--line); }
   button:disabled { opacity: .5; cursor: wait; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   #status { color: var(--muted); font-size: 13px; flex: 1 1 100%; min-height: 1.4em; }
   #map { flex: 1; min-height: 0; }
-  .legend { background: var(--bg); color: var(--fg); padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; line-height: 1.7; }
+  .legend, .itin { background: var(--bg); color: var(--fg); padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; line-height: 1.7; }
   .legend label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+  .legend .head { font-weight: 600; margin-top: 4px; }
   .opt { font-size: 13px; color: var(--fg); display: flex; align-items: center; gap: 5px; cursor: pointer; }
   .leaflet-container.routing { cursor: crosshair; }
   button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
   .swatch { width: 22px; height: 0; border-top: 4px solid; }
   .swatch.dashed { border-top-style: dashed; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid #33414f; background: #fff; margin: 0 6px; }
+  .itin { width: 330px; max-width: calc(100vw - 70px); max-height: calc(100vh - 200px); overflow-y: auto; line-height: 1.45; font-size: 13px; }
+  .itin h3 { margin: 0 0 4px; font-size: 15px; }
+  .itin ol { list-style: none; margin: 8px 0; padding: 0; }
+  .itin li { padding: 5px 0; border-top: 1px solid var(--line); }
+  .itin .muted, .leaflet-popup-content .muted { color: var(--muted); font-size: 12px; }
+  .chip { display: inline-block; min-width: 2.2em; padding: 0 5px; border-radius: 4px; font-weight: 700; font-size: 12px; text-align: center; line-height: 1.6; }
+  .deps { border-collapse: collapse; margin-top: 4px; }
+  .deps td { padding: 1px 6px 1px 0; vertical-align: top; }
+  .leaflet-popup-content { font-size: 13px; }
 </style>
 </head>
 <body>
@@ -41,17 +55,22 @@
     <input id="from" type="text" placeholder="From: address, place, or lat, lon" aria-label="Origin" autocomplete="off">
     <button id="swap" type="button" class="secondary" title="Swap origin and destination" aria-label="Swap">⇄</button>
     <input id="to" type="text" placeholder="To: address, place, or lat, lon" aria-label="Destination" autocomplete="off">
+    <select id="mode" aria-label="Travel mode" title="Walk only, or walk plus Wiener Linien U-Bahn, tram and bus">
+      <option value="walk">Walk</option>
+      <option value="transit">Walk + transit</option>
+    </select>
+    <input id="when" type="datetime-local" aria-label="Leave at (Vienna time)" title="Leave at (Vienna time). Used for transit routes and station departures.">
     <button id="routeGo" type="submit">Route</button>
     <button id="pick" type="button" class="secondary" title="Click the map to set A, then B">Pick on map</button>
   </form>
   <form id="search">
-    <input id="city" type="text" placeholder="City name, e.g. Lisbon" aria-label="City name" required>
+    <input id="city" type="text" placeholder="Place in Vienna, e.g. Ottakring" aria-label="Place name" required>
     <button id="go" type="submit">Show paths</button>
   </form>
-  <button id="view" class="secondary" type="button" title="Load paths for the area currently on screen">Load current view</button>
+  <button id="view" class="secondary" type="button" title="Show the paths in the area currently on screen">Load current view</button>
   <label class="opt" title="Never use stairs (unless tagged with a wheelchair ramp) or ways tagged wheelchair=no"><input type="checkbox" id="optSteps"> Step-free</label>
   <label class="opt" title="Use elevation: uphill and steep downhill cost more (Tobler hiking function)"><input type="checkbox" id="optHills"> Weigh hills</label>
-  <div id="status" role="status">Type an origin and a destination, or turn on “Pick on map” and click. Use the city box to show the path overview.</div>
+  <div id="status" role="status">Type an origin and a destination, or turn on “Pick on map” and click. Use the place box to show the path overview.</div>
 </header>
 <div id="map"></div>
 
@@ -65,12 +84,14 @@ const map = L.map('map', { preferCanvas: true }).setView([48.2082, 16.3738], 12)
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   referrerPolicy: 'strict-origin-when-cross-origin',
-  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · ' +
+    'Transit: <a href="https://www.data.gv.at/katalog/dataset/wiener-linien-fahrplandaten-gtfs-wien">Wiener Linien</a> (CC BY 4.0) · ' +
+    'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>'
 }).addTo(map);
 
 if (location.protocol === 'file:') {
   document.getElementById('status').textContent =
-    'Opened from a file: OSM tiles and search will be blocked. Serve this folder over http (see the note in the code).';
+    'Opened from a file: the data, OSM tiles and search will be blocked. Serve this folder over http (see the README).';
 }
 
 /* ---------- 2. Path categories (what counts as "pedestrian") ---------- */
@@ -88,34 +109,46 @@ for (const key in CATEGORIES) {
   if (CATEGORIES[key].on) groups[key].addTo(map);
 }
 
-function categorize(tags) {
-  if (tags.highway === 'footway') {
-    if (tags.footway === 'sidewalk') return 'sidewalk';
-    if (tags.footway === 'crossing') return 'crossing';
-    return 'footway';
-  }
-  return tags.highway; // pedestrian | path | steps
+// Transit layers (filled in once the timetable has loaded). GTFS route_type: 0 tram, 1 metro, 3 bus.
+const TRANSIT = {
+  ubahn:    { label: 'U-Bahn',   on: true  },
+  tram:     { label: 'Tram',     on: false },
+  bus:      { label: 'Bus',      on: false },
+  stations: { label: 'Stations', on: false }
+};
+const transitGroups = {};
+for (const key in TRANSIT) {
+  transitGroups[key] = L.layerGroup();
+  if (TRANSIT[key].on) transitGroups[key].addTo(map);
 }
+const lineGroup = type => (type === 1 ? 'ubahn' : type === 0 ? 'tram' : 'bus');
 
 /* ---------- 3. Legend with on/off toggles ---------- */
 const legend = L.control({ position: 'bottomright' });
 legend.onAdd = () => {
   const div = L.DomUtil.create('div', 'legend');
+  const row = (html, on, layer) => {
+    const r = L.DomUtil.create('label', '', div);
+    r.innerHTML = `<input type="checkbox" ${on ? 'checked' : ''}>` + html;
+    r.querySelector('input').addEventListener('change', e => e.target.checked ? layer.addTo(map) : map.removeLayer(layer));
+  };
   for (const key in CATEGORIES) {
     const c = CATEGORIES[key];
-    const row = L.DomUtil.create('label', '', div);
-    row.innerHTML =
-      `<input type="checkbox" ${c.on ? 'checked' : ''}>` +
-      `<span class="swatch ${c.dash ? 'dashed' : ''}" style="border-color:${c.color}"></span>${c.label}`;
-    row.querySelector('input').addEventListener('change', e =>
-      e.target.checked ? groups[key].addTo(map) : map.removeLayer(groups[key]));
+    row(`<span class="swatch ${c.dash ? 'dashed' : ''}" style="border-color:${c.color}"></span>${c.label}`, c.on, groups[key]);
+  }
+  L.DomUtil.create('div', 'head', div).textContent = 'Transit';
+  const sw = { ubahn: '#e3000f', tram: '#c00808', bus: '#0a295d' };
+  for (const key in TRANSIT) {
+    const t = TRANSIT[key];
+    row((key === 'stations' ? '<span class="dot"></span>' : `<span class="swatch" style="border-color:${sw[key]}"></span>`) + t.label,
+      t.on, transitGroups[key]);
   }
   L.DomEvent.disableClickPropagation(div);
   return div;
 };
 legend.addTo(map);
 
-/* ---------- 4. Geocode the city (Nominatim) ---------- */
+/* ---------- 4. Geocode the place (Nominatim) ---------- */
 async function geocode(name) {
   const url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=' + encodeURIComponent(name);
   const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
@@ -126,64 +159,129 @@ async function geocode(name) {
   return hits.find(h => h.osm_type === 'relation') || hits[0];
 }
 
-/* ---------- 5. Load ways from the local file ---------- */
-const DATA_URL = 'data/city.json';
-const HIGHWAYS = 'footway|pedestrian|path|steps';
-const PED = new Set(HIGHWAYS.split('|'));
-const NOT_WALKABLE = new Set(['motorway', 'motorway_link', 'trunk', 'trunk_link',
-  'bridleway', 'proposed', 'construction', 'raceway', 'bus_guideway', 'escape']);
+/* ---------- 5. Data: compiled once by tools/build_web_data.py, then cached by the browser ----------
+   manifest.json (always revalidated) names the current data files. Their names carry a content hash, so a copy
+   in Cache Storage never goes stale: repeat visits load from disk, and a rebuild simply changes the names. */
+const DATA_DIR = 'data/web/';
+const CACHE_NAME = 'capstonepath-data';
+const TYPED = { u1: Uint8Array, i2: Int16Array, u2: Uint16Array, i4: Int32Array, u4: Uint32Array, f4: Float32Array, f8: Float64Array };
+const once = fn => { let p = null; return () => (p ??= fn().catch(e => { p = null; throw e; })); };
 
-const isPed = t => PED.has(t.highway);
-const isWalkable = t => t.highway && !NOT_WALKABLE.has(t.highway) && t.foot !== 'no' && t.access !== 'private';
+const getManifest = once(async () => {
+  const res = await fetch(DATA_DIR + 'manifest.json', { cache: 'no-cache' });
+  if (!res.ok) throw new Error('Could not load ' + DATA_DIR + 'manifest.json (' + res.status + '). Run tools/build_web_data.py and serve the folder over http.');
+  const m = await res.json();
+  pruneCache(m);
+  return m;
+});
 
-let allWays = null; // parsed once, then reused for every search and route
-async function loadWays() {
-  if (!allWays) {
-    const res = await fetch(DATA_URL);
-    if (!res.ok) throw new Error('Could not load ' + DATA_URL + ' (' + res.status + '). Serve the folder over http.');
-    allWays = (await res.json()).elements.filter(el => el.type === 'way' && el.geometry);
-  }
-  return allWays;
+async function openCache() {
+  try { return await caches.open(CACHE_NAME); } catch { return null; } // no Cache Storage outside https/localhost
 }
+
+async function pruneCache(m) {
+  const cache = await openCache();
+  if (!cache) return;
+  const keep = new Set(Object.values(m.files).map(f => new URL(DATA_DIR + f, location.href).href));
+  for (const req of await cache.keys()) if (!keep.has(req.url)) cache.delete(req);
+}
+
+async function fetchCached(url) {
+  const cache = await openCache();
+  let res = cache && await cache.match(url);
+  if (!res) {
+    res = await fetch(url);
+    if (!res.ok) throw new Error('Could not load ' + url + ' (' + res.status + ')');
+    if (cache) cache.put(url, res.clone()).catch(() => {}); // a full quota only costs a download next visit
+  }
+  return res.arrayBuffer();
+}
+
+async function gunzip(buf) {
+  const b = new Uint8Array(buf, 0, 2);
+  if (b[0] !== 0x1f || b[1] !== 0x8b) return buf; // the server already decoded it (Content-Encoding: gzip)
+  return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+}
+
+// "CPW1" | u32 header length | header JSON | pad to 8 | typed arrays (see tools/build_web_data.py)
+function unpack(buf) {
+  if (new TextDecoder().decode(new Uint8Array(buf, 0, 4)) !== 'CPW1') throw new Error('Unexpected data file format.');
+  const len = new DataView(buf).getUint32(4, true);
+  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, len)));
+  const base = Math.ceil((8 + len) / 8) * 8, a = {};
+  for (const [name, s] of Object.entries(header.sections)) a[name] = new TYPED[s.dtype](buf, base + s.offset, s.length);
+  return { h: header, a };
+}
+
+const loadPart = async name => unpack(await gunzip(await fetchCached(DATA_DIR + (await getManifest()).files[name])));
+
+const WAY_STEPFREE_BLOCKED = 1; // wayFlags bit, set by the build script (stairs without a ramp, or wheelchair=no)
+
+// The walkable network: every way the old page routed on (pedestrian ways plus ordinary walkable streets).
+const loadWalk = once(async () => {
+  const { h, a } = await loadPart('walk');
+  const N = a.nodeLat.length, nw = a.wayCat.length;
+  const lat = new Float64Array(N), lon = new Float64Array(N);
+  for (let i = 0; i < N; i++) { lat[i] = a.nodeLat[i] / 1e7; lon[i] = a.nodeLon[i] / 1e7; }
+  const bounds = new Float64Array(nw * 4); // minlat, minlon, maxlat, maxlon
+  for (let w = 0; w < nw; w++) {
+    let s = 90, ww = 180, n = -90, e = -180;
+    for (let k = a.wayOff[w]; k < a.wayOff[w + 1]; k++) {
+      const i = a.wayNodes[k];
+      s = Math.min(s, lat[i]); n = Math.max(n, lat[i]); ww = Math.min(ww, lon[i]); e = Math.max(e, lon[i]);
+    }
+    bounds.set([s, ww, n, e], w * 4);
+  }
+  return { h, a, N, nw, lat, lon, bounds, graph: null, comp: {}, grid: null };
+});
 
 // Does any point of the way fall inside the box? (bounds check first as a quick reject)
-function inBox(way, s, w, n, e) {
-  const b = way.bounds;
-  if (b && (b.maxlat < s || b.minlat > n || b.maxlon < w || b.minlon > e)) return false;
-  return way.geometry.some(p => p && p.lat >= s && p.lat <= n && p.lon >= w && p.lon <= e);
+function inBox(W, w, s, ww, n, e) {
+  const b = W.bounds, o = w * 4;
+  if (b[o + 2] < s || b[o] > n || b[o + 3] < ww || b[o + 1] > e) return false;
+  for (let k = W.a.wayOff[w]; k < W.a.wayOff[w + 1]; k++) {
+    const i = W.a.wayNodes[k];
+    if (W.lat[i] >= s && W.lat[i] <= n && W.lon[i] >= ww && W.lon[i] <= e) return true;
+  }
+  return false;
 }
 
-// Overview: pedestrian ways only
-const queryByArea = async () => (await loadWays()).filter(x => isPed(x.tags || {}));
-const queryByBbox = async (s, w, n, e) =>
-  (await loadWays()).filter(x => isPed(x.tags || {}) && inBox(x, s, w, n, e));
+// Overview: pedestrian ways only (wayCat > 0), as way indices
+const queryByArea = async () => { const W = await loadWalk(); const r = []; for (let w = 0; w < W.nw; w++) if (W.a.wayCat[w]) r.push(w); return r; };
+const queryByBbox = async (s, w, n, e) => { const W = await loadWalk(); return (await queryByArea()).filter(x => inBox(W, x, s, w, n, e)); };
+let walkData = null; // set once loaded; draw() and the walk-only route read it
+loadWalk().then(W => { walkData = W; }, () => {});
 
-// Routing: pedestrian ways plus ordinary walkable streets
-const queryWalkable = async (s, w, n, e) =>
-  (await loadWays()).filter(x => { const t = x.tags || {}; return (isPed(t) || isWalkable(t)) && inBox(x, s, w, n, e); });
+function wayTags(W, w) {
+  const t = {}, K = W.h.tagKeys.length;
+  W.h.tagKeys.forEach((k, j) => { const s = W.a.wayTags[w * K + j]; if (s) t[k] = W.h.strings[s]; });
+  return t;
+}
 
 /* ---------- 6. Draw ---------- */
 function clearPaths() { for (const k in groups) groups[k].clearLayers(); }
 
 function draw(ways) {
   clearPaths();
-  const counts = {};
+  const W = walkData, counts = {};
   for (const w of ways) {
-    if (!w.geometry) continue;
-    const tags = w.tags || {};
-    const cat = categorize(tags);
+    const cat = W.h.cats[W.a.wayCat[w]];
     const style = CATEGORIES[cat];
     if (!style) continue;
     counts[cat] = (counts[cat] || 0) + 1;
-
-    const line = L.polyline(w.geometry.map(p => [p.lat, p.lon]), {
+    const pts = [];
+    for (let k = W.a.wayOff[w]; k < W.a.wayOff[w + 1]; k++) { const i = W.a.wayNodes[k]; pts.push([W.lat[i], W.lon[i]]); }
+    const line = L.polyline(pts, {
       color: style.color, weight: style.weight, opacity: 0.9, dashArray: style.dash || null
     });
-    const rows = ['name', 'highway', 'surface', 'width', 'incline', 'lit', 'wheelchair']
-      .filter(k => tags[k]).map(k => `<b>${k}</b>: ${escapeHtml(tags[k])}`).join('<br>');
-    const html = `${rows || 'unnamed way'}<br><a href="https://www.openstreetmap.org/way/${w.id}" target="_blank" rel="noopener">View on OSM</a>`;
-    // In route mode the click belongs to routing; the feature popup only opens when route mode is off.
-    line.on('click', ev => { if (!routeMode) L.popup().setLatLng(ev.latlng).setContent(html).openOn(map); });
+    // Tags are looked up on click, so drawing 100k ways doesn't build 100k popups.
+    line.on('click', ev => {
+      if (routeMode) return; // in route mode the click belongs to routing
+      const tags = wayTags(W, w);
+      const rows = ['name', 'highway', 'surface', 'width', 'incline', 'lit', 'wheelchair']
+        .filter(k => tags[k]).map(k => `<b>${k}</b>: ${escapeHtml(tags[k])}`).join('<br>');
+      L.popup().setLatLng(ev.latlng).setContent(`${rows || 'unnamed way'}<br><a href="https://www.openstreetmap.org/way/${W.a.wayId[w]}" target="_blank" rel="noopener">View on OSM</a>`).openOn(map);
+    });
     groups[cat].addLayer(line);
   }
   return counts;
@@ -201,8 +299,8 @@ const setBusy = (busy, msg) => { buttons.forEach(b => b.disabled = busy); status
 function summary(counts) {
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   return total
-    ? `Loaded ${total.toLocaleString()} ways. ` + Object.entries(counts).map(([k, v]) => `${CATEGORIES[k].label}: ${v.toLocaleString()}`).join(' · ')
-    : 'No pedestrian ways found here.';
+    ? `Showing ${total.toLocaleString()} ways. ` + Object.entries(counts).map(([k, v]) => `${CATEGORIES[k].label}: ${v.toLocaleString()}`).join(' · ')
+    : 'No pedestrian ways found here (the data covers Vienna).';
 }
 
 document.getElementById('search').addEventListener('submit', async e => {
@@ -214,14 +312,8 @@ document.getElementById('search').addEventListener('submit', async e => {
     const place = await geocode(name);
     const [s, n, w, ea] = place.boundingbox.map(Number);
     map.fitBounds([[s, w], [n, ea]]);
-
-    setBusy(true, 'Downloading pedestrian paths (large cities can take a minute)…');
-    let ways;
-    if (place.osm_type === 'relation')      ways = await queryByArea(3600000000 + Number(place.osm_id));
-    else if (place.osm_type === 'way')      ways = await queryByArea(2400000000 + Number(place.osm_id));
-    else                                    ways = await queryByBbox(s, w, n, ea);
-
-    setBusy(false, summary(draw(ways)));
+    await loadWalk();
+    setBusy(false, summary(draw(await queryByBbox(s, w, n, ea))));
   } catch (err) {
     setBusy(false, err.message);
   }
@@ -230,20 +322,21 @@ document.getElementById('search').addEventListener('submit', async e => {
 document.getElementById('view').addEventListener('click', async () => {
   if (map.getZoom() < 10) { statusEl.textContent = 'Zoom in a little further (level 10+), then try again.'; return; }
   try {
-    setBusy(true, 'Downloading paths for this view…');
+    setBusy(true, 'Finding paths in this view…');
+    await loadWalk();
     const b = map.getBounds();
-    const ways = await queryByBbox(b.getSouth(), b.getWest(), b.getNorth(), b.getEast());
-    setBusy(false, summary(draw(ways)));
+    setBusy(false, summary(draw(await queryByBbox(b.getSouth(), b.getWest(), b.getNorth(), b.getEast()))));
   } catch (err) {
     setBusy(false, err.message);
   }
 });
 
-/* ---------- 8. Walking routes between two clicks ---------- */
-// Pedestrians can also use ordinary streets, so routing uses a wider "walkable" network than the
-// display layers above: every highway except motorways, cycleways etc., and nothing tagged foot=no.
-const WALKABLE = 'way["highway"]["highway"!~"^(motorway|motorway_link|trunk|trunk_link|cycleway|bridleway|proposed|construction|raceway|bus_guideway|escape)$"]["foot"!="no"]["access"!="private"]';
+/* ---------- 8. Walking routes ----------
+   Pedestrians can also use ordinary streets, so routing uses a wider "walkable" network than the display layers:
+   every highway except motorways, bridleways etc., and nothing tagged foot=no or access=private. The whole city is
+   one graph in typed arrays (built once), so there is no distance cap. */
 const WALK_SPEED = 1.39; // m/s, about 5 km/h
+const MAX_SNAP = 300;    // m from a point to the network
 const routeLayer = L.layerGroup().addTo(map);
 let routeMode = false; // "Pick on map" mode
 
@@ -253,10 +346,7 @@ const haversine = (a, b) => {
   const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLon / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(h));
 };
-
-// Step-free rule: a hard exclusion, not a weight. Steps are allowed only if tagged with a wheelchair ramp.
-const stepFreeBlocked = t =>
-  (t.highway === 'steps' && t['ramp:wheelchair'] !== 'yes') || t.wheelchair === 'no';
+const nodePt = (W, i) => ({ lat: W.lat[i], lon: W.lon[i] });
 
 // Tobler's hiking function: walking speed (m/s) falls off with slope, fastest on a slight (-5%) downhill.
 const V_MAX = 6 / 3.6;
@@ -266,74 +356,89 @@ function toblerTime(d, rise) {
   return d / (6 * Math.exp(-3.5 * Math.abs(s + 0.05)) / 3.6);
 }
 
-// Ground elevation is wrong on bridges and tunnels, so interpolate between the way's two ends there.
-function wayElevations(w, t) {
-  const g = w.geometry;
-  const e = g.map(p => (p ? elevAt(p.lat, p.lon) : undefined));
-  if ((t.bridge || t.tunnel) && g.length > 1 && !g.includes(null) && e[0] !== undefined && e[e.length - 1] !== undefined) {
-    const cum = [0];
-    for (let i = 1; i < g.length; i++) cum.push(cum[i - 1] + haversine(g[i - 1], g[i]));
-    const total = cum[cum.length - 1] || 1;
-    return e.map((_, i) => e[0] + (e[e.length - 1] - e[0]) * cum[i] / total);
+// Ways that share a node are connected, which is what makes it a graph. Each directed edge stores its length and
+// its rise (elevation is precomputed per way-node, with bridges and tunnels interpolated between their ends).
+function graphOf(W) {
+  if (W.graph) return W.graph;
+  const { a, N } = W, off = a.wayOff, wn = a.wayNodes, ele = a.wayEle;
+  const start = new Uint32Array(N + 1);
+  for (let w = 0; w < W.nw; w++)
+    for (let k = off[w] + 1; k < off[w + 1]; k++) if (wn[k] !== wn[k - 1]) { start[wn[k - 1] + 1]++; start[wn[k] + 1]++; }
+  for (let i = 0; i < N; i++) start[i + 1] += start[i];
+  const M = start[N], fill = start.slice(0, N);
+  const to = new Int32Array(M), dist = new Float32Array(M), rise = new Float32Array(M), way = new Uint32Array(M);
+  for (let w = 0; w < W.nw; w++) {
+    for (let k = off[w] + 1; k < off[w + 1]; k++) {
+      const u = wn[k - 1], v = wn[k];
+      if (u === v) continue;
+      const d = haversine(nodePt(W, u), nodePt(W, v));
+      const r = ele[k] === -32768 || ele[k - 1] === -32768 ? NaN : (ele[k] - ele[k - 1]) / 10;
+      let e = fill[u]++; to[e] = v; dist[e] = d; rise[e] = r; way[e] = w;
+      e = fill[v]++;     to[e] = u; dist[e] = d; rise[e] = -r; way[e] = w; // one-way tags are ignored for walking
+    }
   }
-  return e;
+  return (W.graph = { start, to, dist, rise, way });
 }
 
-// Ways that share a node id are connected, which is what makes it a graph.
-// Each edge is [neighbour, cost, metres]. Cost is metres, or seconds when opt.hills is on (then
-// uphill and downhill differ, so a→b and b→a get separate costs).
-function buildGraph(ways, opt = {}) {
-  const nodes = new Map();
-  const get = (id, p) => {
-    if (!nodes.has(id)) nodes.set(id, { id, lat: p.lat, lon: p.lon, adj: [] });
-    return nodes.get(id);
-  };
-  for (const w of ways) {
-    if (!w.nodes || !w.geometry) continue;
-    const t = w.tags || {};
-    if (opt.stepFree && stepFreeBlocked(t)) continue;
-    const ele = opt.hills ? wayElevations(w, t) : null;
-    for (let i = 1; i < w.nodes.length; i++) {
-      const pa = w.geometry[i - 1], pb = w.geometry[i];
-      if (!pa || !pb) continue;
-      const a = get(w.nodes[i - 1], pa), b = get(w.nodes[i], pb);
-      const d = haversine(a, b);
-      let up = d, down = d; // cost a→b, b→a (one-way tags are ignored for walking)
-      if (opt.hills) {
-        if (ele[i] !== undefined && ele[i - 1] !== undefined) {
-          const rise = ele[i] - ele[i - 1];
-          up = toblerTime(d, rise); down = toblerTime(d, -rise);
-        } else up = down = d / WALK_SPEED;
+// Cost of an edge: metres, or seconds when opt.hills or opt.seconds is on (then uphill and downhill differ).
+// `reverse` prices walking the edge backwards, for searches that run from the destination.
+function edgeCost(W, G, e, opt, reverse) {
+  if (opt.stepFree && (W.a.wayFlags[G.way[e]] & WAY_STEPFREE_BLOCKED)) return Infinity;
+  const d = G.dist[e];
+  if (!opt.hills) return opt.seconds ? d / WALK_SPEED : d;
+  const r = G.rise[e];
+  return r === r ? toblerTime(d, reverse ? -r : r) : d / WALK_SPEED;
+}
+
+// Snapping a point to a tiny isolated fragment would make routing fail, so snap only to the main network
+// (computed separately for step-free routing, where stairs split the graph).
+function mainComponent(W, stepFree) {
+  const key = stepFree ? 'sf' : 'all';
+  if (W.comp[key]) return W.comp[key];
+  const G = graphOf(W), lab = new Int32Array(W.N).fill(-1), stack = new Int32Array(W.N);
+  let best = -1, bestSize = 0, c = 0;
+  for (let s = 0; s < W.N; s++) {
+    if (lab[s] >= 0) continue;
+    let sp = 0, size = 0;
+    stack[sp++] = s; lab[s] = c;
+    while (sp) {
+      const u = stack[--sp]; size++;
+      for (let e = G.start[u]; e < G.start[u + 1]; e++) {
+        if (stepFree && (W.a.wayFlags[G.way[e]] & WAY_STEPFREE_BLOCKED)) continue;
+        const v = G.to[e];
+        if (lab[v] < 0) { lab[v] = c; stack[sp++] = v; }
       }
-      a.adj.push([b, up, d]); b.adj.push([a, down, d]);
     }
+    if (size > bestSize) { bestSize = size; best = c; }
+    c++;
   }
-  return keepLargestComponent(nodes);
+  return (W.comp[key] = { lab, main: best });
 }
 
-// Snapping a click to a tiny isolated fragment would make routing fail, so keep only the main network.
-function keepLargestComponent(nodes) {
-  const seen = new Set(); let best = [];
-  for (const start of nodes.values()) {
-    if (seen.has(start)) continue;
-    const comp = [], stack = [start]; seen.add(start);
-    while (stack.length) {
-      const u = stack.pop(); comp.push(u);
-      for (const [v] of u.adj) if (!seen.has(v)) { seen.add(v); stack.push(v); }
+// Grid index (about 220 m cells) for nearest-node lookups.
+const CELL_LAT = 0.002, CELL_LON = 0.003;
+function nearestNode(W, latlng, stepFree) {
+  if (!W.grid) {
+    W.grid = new Map();
+    for (let i = 0; i < W.N; i++) {
+      const k = Math.floor(W.lat[i] / CELL_LAT) * 1e6 + Math.floor(W.lon[i] / CELL_LON);
+      let arr = W.grid.get(k); if (!arr) W.grid.set(k, arr = []); arr.push(i);
     }
-    if (comp.length > best.length) best = comp;
   }
-  return best;
-}
-
-const nearestNode = (nodes, latlng) => {
-  const q = { lat: latlng.lat, lon: latlng.lng };
-  let best = null, bd = Infinity;
-  for (const n of nodes) { const d = haversine(q, n); if (d < bd) { bd = d; best = n; } }
+  const { lab, main } = mainComponent(W, stepFree), q = { lat: latlng.lat, lon: latlng.lng };
+  const cy = Math.floor(q.lat / CELL_LAT), cx = Math.floor(q.lon / CELL_LON);
+  let best = -1, bd = Infinity;
+  for (let y = cy - 2; y <= cy + 2; y++) for (let x = cx - 2; x <= cx + 2; x++) {
+    for (const i of W.grid.get(y * 1e6 + x) || []) {
+      if (lab[i] !== main) continue;
+      const d = haversine(q, nodePt(W, i));
+      if (d < bd) { bd = d; best = i; }
+    }
+  }
   return { node: best, dist: bd };
-};
+}
 
-// Minimal binary min-heap for the A* open set.
+// Minimal binary min-heap for the open set.
 class Heap {
   constructor() { this.a = []; }
   get size() { return this.a.length; }
@@ -361,111 +466,292 @@ class Heap {
   }
 }
 
-// A* with straight-line distance as the heuristic. With hills on, costs are seconds, so the heuristic
-// divides by the fastest possible speed and still never overestimates.
-function astar(start, goal, opt = {}) {
-  const hs = opt.hills ? 1 / V_MAX : 1;
-  const g = new Map([[start, 0]]), prev = new Map(), closed = new Set(), open = new Heap();
-  open.push(start, haversine(start, goal) * hs);
+// A* to `goal` with straight-line distance as the heuristic (divided by the fastest possible speed when costs are
+// seconds, so it never overestimates), or plain Dijkstra up to cost `limit` when there is no goal.
+function search(W, src, opt, { goal = -1, limit = Infinity, reverse = false } = {}) {
+  const G = graphOf(W), g = new Float64Array(W.N).fill(Infinity), prev = new Int32Array(W.N).fill(-1);
+  const closed = new Uint8Array(W.N), open = new Heap();
+  const hs = opt.hills ? 1 / V_MAX : opt.seconds ? 1 / WALK_SPEED : 1;
+  const gp = goal >= 0 ? nodePt(W, goal) : null;
+  const h = v => (gp ? haversine(nodePt(W, v), gp) * hs : 0);
+  g[src] = 0; open.push(src, h(src));
   while (open.size) {
     const u = open.pop();
-    if (u === goal) break;
-    if (closed.has(u)) continue;
-    closed.add(u);
-    for (const [v, c] of u.adj) {
-      const ng = g.get(u) + c;
-      if (ng < (g.get(v) ?? Infinity)) { g.set(v, ng); prev.set(v, u); open.push(v, ng + haversine(v, goal) * hs); }
+    if (closed[u]) continue;
+    closed[u] = 1;
+    if (u === goal || g[u] > limit) break;
+    for (let e = G.start[u]; e < G.start[u + 1]; e++) {
+      const c = edgeCost(W, G, e, opt, reverse);
+      if (c === Infinity) continue;
+      const v = G.to[e], ng = g[u] + c;
+      if (ng < g[v]) { g[v] = ng; prev[v] = u; open.push(v, ng + h(v)); }
     }
   }
-  if (start !== goal && !prev.has(goal)) return null;
-  const path = [goal];
-  for (let u = goal; prev.has(u);) { u = prev.get(u); path.push(u); }
+  return { g, prev };
+}
+
+function walkPath(W, from, to, opt) {
+  const { g, prev } = search(W, from, opt, { goal: to });
+  if (g[to] === Infinity) return null;
+  const path = [to];
+  for (let u = to; prev[u] >= 0;) { u = prev[u]; path.push(u); }
   path.reverse();
   let meters = 0;
-  for (let i = 1; i < path.length; i++) meters += haversine(path[i - 1], path[i]);
-  return { path, meters, seconds: opt.hills ? g.get(goal) : meters / WALK_SPEED };
+  for (let i = 1; i < path.length; i++) meters += haversine(nodePt(W, path[i - 1]), nodePt(W, path[i]));
+  return { path, meters, seconds: opt.hills ? g[to] : meters / WALK_SPEED };
 }
 
-// ---- elevation: Terrarium DEM tiles, fetched once per area and decoded in the browser ----
-const DEM_Z = 13;
-const DEM_URL = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`; // swap for a local path to go offline
-const demTiles = new Map(); // "x/y" -> RGBA bytes
-
-const demXY = (lat, lon) => {
-  const n = 2 ** DEM_Z, r = lat * Math.PI / 180;
-  return { x: (lon + 180) / 360 * n, y: (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * n };
-};
-
-async function loadDemTile(x, y) {
-  const key = x + '/' + y;
-  if (demTiles.has(key)) return;
-  const img = new Image();
-  img.crossOrigin = 'anonymous';
-  img.src = DEM_URL(DEM_Z, x, y);
-  await img.decode();
-  const c = document.createElement('canvas'); c.width = c.height = 256;
-  const ctx = c.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(img, 0, 0);
-  demTiles.set(key, ctx.getImageData(0, 0, 256, 256).data);
-}
-
-async function prefetchDem(s, w, n, e) {
-  const p = demXY(n, w), q = demXY(s, e), jobs = [];
-  for (let x = Math.floor(p.x); x <= Math.floor(q.x); x++)
-    for (let y = Math.floor(p.y); y <= Math.floor(q.y); y++) jobs.push(loadDemTile(x, y));
-  try { await Promise.all(jobs); }
-  catch { throw new Error('Could not load elevation tiles. Untick “Weigh hills”, or check the connection.'); }
-}
-
-function elevAt(lat, lon) {
-  const { x, y } = demXY(lat, lon), tx = Math.floor(x), ty = Math.floor(y);
-  const px = demTiles.get(tx + '/' + ty);
-  if (!px) return undefined;
-  const i = (Math.min(255, Math.floor((x - tx) * 256)) + 256 * Math.min(255, Math.floor((y - ty) * 256))) * 4;
-  return px[i] * 256 + px[i + 1] + px[i + 2] / 256 - 32768; // Terrarium encoding, metres
+function snapBoth(W, a, b, opt) {
+  const A = nearestNode(W, a, opt.stepFree), B = nearestNode(W, b, opt.stepFree);
+  if (A.dist > MAX_SNAP || B.dist > MAX_SNAP) {
+    const plain = opt.stepFree && nearestNode(W, a, false).dist <= MAX_SNAP && nearestNode(W, b, false).dist <= MAX_SNAP;
+    throw new Error(plain ? 'No step-free way within 300 m of one of the points (only ways with stairs are nearby).'
+                          : 'One of the points is more than 300 m from any walkable way (the data covers Vienna).');
+  }
+  return [A, B];
 }
 
 async function computeRoute(a, b, opt = {}) {
-  const pad = Math.max(0.003, 0.3 * Math.max(Math.abs(a.lat - b.lat), Math.abs(a.lng - b.lng)));
-  const s = Math.min(a.lat, b.lat) - pad, n = Math.max(a.lat, b.lat) + pad;
-  const w = Math.min(a.lng, b.lng) - pad, e = Math.max(a.lng, b.lng) + pad;
-
-  //no more distance cap needed
-  // if (haversine({ lat: a.lat, lon: a.lng }, { lat: b.lat, lon: b.lng }) > 16000) {
-  //   throw new Error('Those points are more than 16 km apart. Pick closer points, or use a routing server (see notes).');
-  // }
-  // Same local data as the overview: its pedestrian ways plus ordinary walkable streets,
-  // so every drawn path is routable.
-  if (opt.hills) await prefetchDem(s, w, n, e);
-  const ways = await queryWalkable(s, w, n, e);
-
-  const find = o => {
-    const nodes = buildGraph(ways, o);
-    if (!nodes.length) return null;
-    const A = nearestNode(nodes, a), B = nearestNode(nodes, b);
-    if (A.dist > 300 || B.dist > 300) throw new Error('One of the points is more than 300 m from any walkable way.');
-    return astar(A.node, B.node, o);
-  };
-  const r = find(opt);
+  const W = await loadWalk();
+  const [A, B] = snapBoth(W, a, b, opt);
+  const r = walkPath(W, A.node, B.node, opt);
   if (r) return r;
-  if (opt.stepFree) {
-    let withSteps = null;
-    try { withSteps = find({ ...opt, stepFree: false }); } catch { /* ignore */ }
-    if (withSteps) throw new Error('No step-free route exists between these points in the data (a route with stairs does).');
-  }
-  throw new Error('No walking connection found inside this area.');
+  throw new Error('No walking connection found between these points.');
 }
 
-/* ---------- 9. Origin / destination: search boxes first, map clicks as an option ---------- */
+/* ---------- 9. Transit: Wiener Linien timetable, Connection Scan Algorithm ----------
+   The build script keeps one typical weekday, Saturday and Sunday from the GTFS feed. A trip is a pattern (its stops)
+   plus a time profile (offsets from its first departure) plus a start time; on first use for a day type they are
+   expanded into one array of stop-to-stop connections sorted by departure time, which CSA scans once per query. */
+const CHANGE = 60;           // s, buffer to step off one vehicle and onto another
+const MAX_ACCESS = 20 * 60;  // s, longest walk to the first stop / from the last stop
+const HORIZON = 4 * 3600;    // s, ignore departures more than this after the leave time
+const loadTransit = once(async () => {
+  const { h, a } = await loadPart('transit');
+  const ns = a.stopLat.length, byStation = new Map(), atStop = Array.from({ length: ns }, () => []);
+  for (let s = 0; s < ns; s++) {
+    const k = a.stopStation[s];
+    if (!byStation.has(k)) byStation.set(k, []);
+    byStation.get(k).push(s);
+  }
+  for (let p = 0; p + 1 < a.patOff.length; p++)
+    for (let i = a.patOff[p]; i < a.patOff[p + 1]; i++) atStop[a.patStops[i]].push([p, i - a.patOff[p]]);
+  return { h, a, ns, byStation, atStop, conn: {} };
+});
+
+// Vienna wall-clock helpers. The picker holds Vienna time whatever the visitor's own time zone is.
+function viennaNow() {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Vienna', year: 'numeric', month: '2-digit',
+    day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map(x => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
+}
+function austrianHolidays(y) { // public holidays, which run the Sunday timetable
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const easter = Date.UTC(y, Math.floor((h + l - 7 * m + 114) / 31) - 1, (h + l - 7 * m + 114) % 31 + 1);
+  const iso = t => new Date(t).toISOString().slice(0, 10);
+  const fixed = ['01-01', '01-06', '05-01', '08-15', '10-26', '11-01', '12-08', '12-25', '12-26'].map(md => `${y}-${md}`);
+  return new Set([...fixed, ...[1, 39, 50, 60].map(n => iso(easter + n * 864e5))]);
+}
+function parseWhen(value) {
+  const [date, time = '00:00'] = (value || viennaNow()).split('T');
+  const [hh, mm] = time.split(':').map(Number);
+  const wd = new Date(date + 'T12:00:00Z').getUTCDay();
+  const day = wd === 0 || austrianHolidays(+date.slice(0, 4)).has(date) ? 'sunday' : wd === 6 ? 'saturday' : 'weekday';
+  return { date, day, t: hh * 3600 + mm * 60 };
+}
+const DAY_LABEL = { weekday: 'weekday', saturday: 'Saturday', sunday: 'Sunday / holiday' };
+const hhmm = s => { s = Math.round(s / 60); return `${String(Math.floor(s / 60) % 24).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
+const mins = s => Math.max(1, Math.round(s / 60)) + ' min';
+
+function connections(T, day) {
+  if (T.conn[day]) return T.conn[day];
+  const a = T.a, st = a[`trip_${day}_start`], tp = a[`trip_${day}_pat`], tf = a[`trip_${day}_prof`];
+  let n = 0;
+  for (let k = 0; k < st.length; k++) n += a.patOff[tp[k] + 1] - a.patOff[tp[k]] - 1;
+  const dep = new Int32Array(n), arr = new Int32Array(n), from = new Uint16Array(n), to = new Uint16Array(n);
+  const trip = new Uint32Array(n), seq = new Uint16Array(n);
+  let c = 0;
+  for (let k = 0; k < st.length; k++) {
+    const po = a.patOff[tp[k]], len = a.patOff[tp[k] + 1] - po, fo = a.profOff[tf[k]];
+    for (let i = 0; i + 1 < len; i++, c++) {
+      dep[c] = st[k] + a.profDep[fo + i]; arr[c] = st[k] + a.profArr[fo + i + 1];
+      from[c] = a.patStops[po + i]; to[c] = a.patStops[po + i + 1]; trip[c] = k; seq[c] = i;
+    }
+  }
+  // Sort by departure; ties keep build order, so a trip's own connections stay in sequence.
+  const key = new Float64Array(n);
+  for (let i = 0; i < n; i++) key[i] = dep[i] * 4194304 + i;
+  key.sort();
+  const C = { n, dep: new Int32Array(n), arr: new Int32Array(n), from: new Uint16Array(n), to: new Uint16Array(n),
+              trip: new Uint32Array(n), seq: new Uint16Array(n), ntrips: st.length };
+  for (let j = 0; j < n; j++) {
+    const i = key[j] % 4194304;
+    C.dep[j] = dep[i]; C.arr[j] = arr[i]; C.from[j] = from[i]; C.to[j] = to[i]; C.trip[j] = trip[i]; C.seq[j] = seq[i];
+  }
+  return (T.conn[day] = C);
+}
+
+// Earliest arrival. access[s] / egress[s]: walking seconds origin→stop and stop→destination (Infinity if too far).
+function csa(T, C, t0, access, egress, walkOnly, opt) {
+  const ns = T.ns, a = T.a, fpd = opt.stepFree ? a.fpDistStepFree : a.fpDist;
+  const ready = new Float64Array(ns).fill(Infinity);  // earliest time we can board at this stop
+  const arrived = new Float64Array(ns).fill(Infinity); // earliest time a vehicle drops us here
+  const readyKind = new Uint8Array(ns), readyFrom = new Int32Array(ns).fill(-1); // 1 access, 2 vehicle here, 3 footpath from readyFrom
+  const alightC = new Int32Array(ns).fill(-1), boardC = new Int32Array(ns).fill(-1);
+  const tripBoard = new Int32Array(C.ntrips).fill(-1);
+  for (let s = 0; s < ns; s++) if (access[s] < Infinity) { ready[s] = t0 + access[s]; readyKind[s] = 1; }
+  let best = t0 + walkOnly, bestStop = -1;
+
+  let lo = 0, hi = C.n; // first connection departing at or after t0
+  while (lo < hi) { const m = (lo + hi) >> 1; if (C.dep[m] < t0) lo = m + 1; else hi = m; }
+  for (let c = lo; c < C.n; c++) {
+    const dep = C.dep[c];
+    if (dep >= best || dep > t0 + HORIZON) break;
+    const k = C.trip[c];
+    if (tripBoard[k] < 0) { if (ready[C.from[c]] > dep) continue; tripBoard[k] = c; }
+    const s = C.to[c], t = C.arr[c];
+    if (t >= arrived[s]) continue;
+    arrived[s] = t; alightC[s] = c; boardC[s] = tripBoard[k];
+    if (t + egress[s] < best) { best = t + egress[s]; bestStop = s; }
+    if (t + CHANGE < ready[s]) { ready[s] = t + CHANGE; readyKind[s] = 2; }
+    for (let f = a.fpOff[s]; f < a.fpOff[s + 1]; f++) {
+      if (fpd[f] === 65535) continue;
+      const s2 = a.fpTo[f], t2 = t + fpd[f] / WALK_SPEED + CHANGE;
+      if (t2 < ready[s2]) { ready[s2] = t2; readyKind[s2] = 3; readyFrom[s2] = s; }
+    }
+  }
+  if (bestStop < 0) return null;
+
+  // Walk the pointers back from the last stop: ride legs, with transfer walks between them, then the access walk.
+  const legs = [{ kind: 'walk', fromStop: bestStop, toStop: -1, seconds: egress[bestStop] }];
+  for (let s = bestStop, guard = 0; guard < 30; guard++) {
+    const ca = alightC[s], cb = boardC[s];
+    legs.push({ kind: 'ride', trip: C.trip[ca], from: C.from[cb], to: s, i: C.seq[cb], j: C.seq[ca] + 1, dep: C.dep[cb], arr: C.arr[ca] });
+    const b = C.from[cb];
+    if (readyKind[b] === 1) { legs.push({ kind: 'walk', fromStop: -1, toStop: b, seconds: access[b] }); break; }
+    if (readyKind[b] === 3) {
+      const f0 = readyFrom[b];
+      let d = 0; for (let f = a.fpOff[f0]; f < a.fpOff[f0 + 1]; f++) if (a.fpTo[f] === b) d = fpd[f];
+      legs.push({ kind: 'walk', fromStop: f0, toStop: b, seconds: d / WALK_SPEED });
+      s = f0;
+    } else s = b; // changed vehicles at the same stop
+  }
+  legs.reverse();
+  return { legs, arrive: best };
+}
+
+async function transitRoute(a, b, opt, when) {
+  const [W, T] = await Promise.all([loadWalk(), loadTransit()]);
+  const [A, B] = snapBoth(W, a, b, opt);
+  const o = { ...opt, seconds: true };
+  const walk = walkPath(W, A.node, B.node, o);
+  const acc = search(W, A.node, o, { limit: MAX_ACCESS }).g;
+  const egr = search(W, B.node, o, { limit: MAX_ACCESS, reverse: true }).g;
+  const stopTimes = g => Float64Array.from({ length: T.ns }, (_, s) => {
+    const n = T.a.stopNode[s], v = n >= 0 ? g[n] : Infinity;
+    return v <= MAX_ACCESS ? v : Infinity;
+  });
+  const C = connections(T, when.day);
+  const r = csa(T, C, when.t, stopTimes(acc), stopTimes(egr), walk ? walk.seconds : Infinity, o);
+  return { W, T, A, B, walk, r, o };
+}
+
+const stationName = (T, s) => T.h.strings[T.a.stationName[T.a.stopStation[s]]];
+const stopLL = (T, s) => [T.a.stopLat[s] / 1e7, T.a.stopLon[s] / 1e7];
+const lineChip = l => `<span class="chip" style="background:${l.color};color:${l.text}">${escapeHtml(l.name)}</span>`;
+
+// Geometry of a ride: the trip's shape between the two stops (straight stop-to-stop lines if it has none).
+function rideLatLngs(T, day, leg) {
+  const a = T.a, p = a[`trip_${day}_pat`][leg.trip], po = a.patOff[p], shp = a.patShape[p];
+  if (shp < 0) {
+    const pts = [];
+    for (let i = leg.i; i <= leg.j; i++) pts.push(stopLL(T, a.patStops[po + i]));
+    return pts;
+  }
+  const pts = [], v0 = a.shpOff[shp];
+  for (let v = a.patVtx[po + leg.i]; v <= a.patVtx[po + leg.j]; v++) pts.push([a.shpLat[v0 + v] / 1e7, a.shpLon[v0 + v] / 1e7]);
+  return [stopLL(T, leg.from), ...pts, stopLL(T, leg.to)];
+}
+
+/* ---------- 9b. Transit layers: lines, stations, departures ---------- */
+loadTransit().then(T => {
+  const a = T.a;
+  for (const line of T.h.lines) {
+    const grp = lineGroup(line.type), weight = line.type === 1 ? 5 : line.type === 0 ? 3 : 2;
+    for (const shp of line.shapes) {
+      const pts = [];
+      for (let v = a.shpOff[shp]; v < a.shpOff[shp + 1]; v++) pts.push([a.shpLat[v] / 1e7, a.shpLon[v] / 1e7]);
+      L.polyline(pts, { color: line.color, weight, opacity: line.type === 1 ? 0.9 : 0.7, interactive: false })
+        .bindTooltip(line.name, { sticky: true }).addTo(transitGroups[grp]);
+    }
+  }
+  for (const [k, stops] of T.byStation) {
+    const m = L.circleMarker([a.stationLat[k] / 1e7, a.stationLon[k] / 1e7],
+      { radius: 4, color: '#33414f', weight: 2, fillColor: '#fff', fillOpacity: 1 });
+    m.on('click', ev => { if (!routeMode) L.popup().setLatLng(ev.latlng).setContent(stationPopup(T, k, stops)).openOn(map); });
+    transitGroups.stations.addLayer(m);
+  }
+}).catch(err => console.warn('Transit data unavailable:', err));
+
+function stationPopup(T, k, stops) {
+  const a = T.a, when = parseWhen(whenEl.value), day = when.day;
+  const st = a[`trip_${day}_start`], tp = a[`trip_${day}_pat`], tf = a[`trip_${day}_prof`];
+  const here = new Map(); // pattern -> position(s) at this station
+  for (const s of stops) for (const [p, i] of T.atStop[s]) if (i + 1 < a.patOff[p + 1] - a.patOff[p]) (here.get(p) || here.set(p, []).get(p)).push(i);
+  const lines = new Map(), deps = [];
+  for (const p of here.keys()) lines.set(a.patLine[p], T.h.lines[a.patLine[p]]);
+  for (let t = 0; t < st.length; t++) {
+    const pos = here.get(tp[t]);
+    if (!pos) continue;
+    for (const i of pos) {
+      const d = st[t] + a.profDep[a.profOff[tf[t]] + i];
+      if (d >= when.t && d < when.t + 3600) deps.push([d, tp[t]]);
+    }
+  }
+  deps.sort((x, y) => x[0] - y[0]);
+  const seen = new Map(), rows = [];
+  for (const [d, p] of deps) { // at most the next 2 per line and direction
+    const key = a.patLine[p] + '|' + a.patHeadsign[p];
+    if ((seen.get(key) || 0) >= 2) continue;
+    seen.set(key, (seen.get(key) || 0) + 1);
+    rows.push(`<tr><td>${hhmm(d)}</td><td>${lineChip(T.h.lines[a.patLine[p]])}</td><td>${escapeHtml(T.h.strings[a.patHeadsign[p]])}</td></tr>`);
+    if (rows.length >= 12) break;
+  }
+  const chips = [...lines.values()].sort((x, y) => x.type - y.type || x.name.localeCompare(y.name, undefined, { numeric: true })).map(lineChip).join(' ');
+  return `<b>${escapeHtml(T.h.strings[a.stationName[k]])}</b><br>${chips}<br>` +
+    (rows.length ? `<table class="deps">${rows.join('')}</table>` : '<span class="muted">No departures in the next hour.</span>') +
+    `<div class="muted">Scheduled, typical ${DAY_LABEL[day]} from ${hhmm(when.t)} (not live)</div>`;
+}
+
+/* ---------- 10. Origin / destination: search boxes first, map clicks as an option ---------- */
 const fromEl = document.getElementById('from'), toEl = document.getElementById('to');
 const optSteps = document.getElementById('optSteps'), optHills = document.getElementById('optHills');
+const modeEl = document.getElementById('mode'), whenEl = document.getElementById('when');
+whenEl.value = viennaNow();
 const inputOf = which => (which === 'A' ? fromEl : toEl);
 const pts = { A: null, B: null }, markers = {};
-let routeLine = null, lastGeocode = 0;
+let routeLines = [], lastGeocode = 0;
 const COORDS = /^\s*(-?\d{1,3}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$/;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function clearRouteLine() { if (routeLine) { routeLayer.removeLayer(routeLine); routeLine = null; } }
+// Itinerary panel for transit routes
+const itin = L.control({ position: 'topleft' });
+itin.onAdd = () => {
+  const d = L.DomUtil.create('div', 'itin');
+  d.hidden = true;
+  L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d);
+  return d;
+};
+itin.addTo(map);
+const itinEl = itin.getContainer();
+
+function clearRouteLine() {
+  for (const l of routeLines) routeLayer.removeLayer(l);
+  routeLines = [];
+  itinEl.hidden = true;
+}
 
 function dropMarker(which) {
   if (markers[which]) { routeLayer.removeLayer(markers[which]); markers[which] = null; }
@@ -514,25 +800,86 @@ async function resolve(which) {
   return ll;
 }
 
+const addLine = (latlngs, style) => { const l = L.polyline(latlngs, style).addTo(routeLayer); routeLines.push(l); return l; };
+const WALK_STYLE = { color: '#0b6ef3', weight: 6, opacity: 0.85 };
+
+function drawTransit({ W, T, A, B, walk, r, o }, when) {
+  const legs = r.legs, a = T.a, day = when.day;
+  const items = [];
+  let t = when.t;
+  for (let n = 0; n < legs.length; n++) {
+    const leg = legs[n];
+    if (leg.kind === 'walk') {
+      const from = leg.fromStop < 0 ? A.node : a.stopNode[leg.fromStop], to = leg.toStop < 0 ? B.node : a.stopNode[leg.toStop];
+      const p = from !== to && walkPath(W, from, to, o);
+      if (p) addLine(p.path.map(i => [W.lat[i], W.lon[i]]), { ...WALK_STYLE, weight: 5, dashArray: '2 8', lineCap: 'round' });
+      if (leg.seconds >= 30 || leg.fromStop < 0 || leg.toStop < 0) {
+        const target = leg.toStop < 0 ? 'your destination' : escapeHtml(stationName(T, leg.toStop));
+        items.push(`<li>Walk ${mins(leg.seconds)} to ${target}${p ? ` <span class="muted">(${Math.round(p.meters)} m)</span>` : ''}</li>`);
+      }
+      t += leg.seconds;
+    } else {
+      const p = a[`trip_${day}_pat`][leg.trip], line = T.h.lines[a.patLine[p]];
+      addLine(rideLatLngs(T, day, leg), { color: line.color, weight: 7, opacity: 0.9 })
+        .bindTooltip(`${line.name} → ${T.h.strings[a.patHeadsign[p]]}`, { sticky: true });
+      for (const s of [leg.from, leg.to]) {
+        const m = L.circleMarker(stopLL(T, s), { radius: 5, color: line.color, weight: 3, fillColor: '#fff', fillOpacity: 1 });
+        routeLayer.addLayer(m); routeLines.push(m);
+      }
+      const wait = leg.dep - t;
+      items.push(`<li>${lineChip(line)} towards ${escapeHtml(T.h.strings[a.patHeadsign[p]])}<br>` +
+        `${hhmm(leg.dep)} ${escapeHtml(stationName(T, leg.from))} → ${hhmm(leg.arr)} ${escapeHtml(stationName(T, leg.to))}` +
+        `<br><span class="muted">${leg.j - leg.i} stop${leg.j - leg.i === 1 ? '' : 's'}, ${mins(leg.arr - leg.dep)}` +
+        `${wait >= 60 ? ` · wait ${mins(wait)}` : ''}</span></li>`);
+      t = leg.arr;
+    }
+  }
+  const rides = legs.filter(l => l.kind === 'ride').length, total = r.arrive - when.t;
+  itinEl.innerHTML = `<h3>${mins(total)} · arrive ${hhmm(r.arrive)}</h3>` +
+    `<div class="muted">Leave ${hhmm(when.t)} · ${rides - 1 ? rides - 1 + ' change' + (rides > 2 ? 's' : '') : 'no changes'}` +
+    `${walk ? ` · walking alone: ${mins(walk.seconds)}` : ''}</div><ol>${items.join('')}</ol>` +
+    `<div class="muted">Scheduled times for a typical ${DAY_LABEL[day]} (Wiener Linien timetable of ${T.h.dayTypes[day].date}), not live. ` +
+    `Wiener Linien only: S-Bahn and regional trains aren't included.${o.stepFree ? ' Step-free applies to the walking parts; the feed has no vehicle or platform accessibility data.' : ''}</div>`;
+  itinEl.hidden = false;
+  return total;
+}
+
 async function doRoute() {
   try {
     setBusy(true, 'Finding places…');
     const a = await resolve('A'), b = await resolve('B');
-    setBusy(true, 'Downloading the walkable network and routing…');
     const opt = { stepFree: optSteps.checked, hills: optHills.checked };
+    const flags = [opt.stepFree && 'step-free', opt.hills && 'hill-aware'].filter(Boolean).join(', ');
+    if (modeEl.value === 'transit') {
+      setBusy(true, 'Loading the network and timetable, then routing…');
+      const when = parseWhen(whenEl.value);
+      const res = await transitRoute(a, b, opt, when);
+      clearRouteLine();
+      if (!res.r) {
+        if (!res.walk) throw new Error('No walking or transit connection found between these points.');
+        addLine(res.walk.path.map(i => [res.W.lat[i], res.W.lon[i]]), WALK_STYLE);
+        map.fitBounds(routeLines[0].getBounds(), { padding: [50, 50] });
+        setBusy(false, `Walking is fastest: ${(res.walk.meters / 1000).toFixed(2)} km, about ${mins(res.walk.seconds)}` +
+          `${flags ? ' (' + flags + ')' : ''}. No transit connection beats it at ${hhmm(when.t)} on a typical ${DAY_LABEL[when.day]}.`);
+        return;
+      }
+      const total = drawTransit(res, when);
+      map.fitBounds(L.featureGroup(routeLines).getBounds(), { padding: [50, 50] });
+      setBusy(false, `Walk + transit: ${mins(total)}, arriving ${hhmm(res.r.arrive)}${flags ? ' (' + flags + ')' : ''}. See the panel for the steps.`);
+      return;
+    }
+    setBusy(true, 'Loading the walkable network and routing…');
     const r = await computeRoute(a, b, opt);
     clearRouteLine();
-    routeLine = L.polyline(r.path.map(n => [n.lat, n.lon]), { color: '#0b6ef3', weight: 6, opacity: 0.85 }).addTo(routeLayer);
-    map.fitBounds(routeLine.getBounds(), { padding: [50, 50] });
-    const mins = Math.max(1, Math.round(r.seconds / 60));
-    const flags = [opt.stepFree && 'step-free', opt.hills && 'hill-aware'].filter(Boolean).join(', ');
-    setBusy(false, `Route: ${(r.meters / 1000).toFixed(2)} km, about ${mins} min on foot${flags ? ' (' + flags + ')' : ''}.`);
+    addLine(r.path.map(n => [walkData.lat[n], walkData.lon[n]]), WALK_STYLE);
+    map.fitBounds(routeLines[0].getBounds(), { padding: [50, 50] });
+    setBusy(false, `Route: ${(r.meters / 1000).toFixed(2)} km, about ${mins(r.seconds)} on foot${flags ? ' (' + flags + ')' : ''}.`);
   } catch (err) {
     setBusy(false, err.message);
   }
 }
 
-for (const el of [optSteps, optHills]) el.addEventListener('change', () => { if (pts.A && pts.B) doRoute(); });
+for (const el of [optSteps, optHills, modeEl, whenEl]) el.addEventListener('change', () => { if (pts.A && pts.B) doRoute(); });
 
 document.getElementById('routeForm').addEventListener('submit', e => { e.preventDefault(); doRoute(); });
 
@@ -562,14 +909,15 @@ map.on('click', e => {
   else statusEl.textContent = which === 'A' ? 'Now click the destination (B).' : 'Now click the origin (A).';
 });
 
-/* ---------- 10. Autoload the overview on page load ---------- */
+/* ---------- 11. Autoload the overview on page load ---------- */
 (async () => {
   try {
-    setBusy(true, 'Loading local path data…');
-    const ways = await queryByArea();          // all pedestrian ways in data/city.json
-    const counts = draw(ways);
-    const pts = ways.flatMap(w => w.bounds ? [[w.bounds.minlat, w.bounds.minlon], [w.bounds.maxlat, w.bounds.maxlon]] : []);
-    if (pts.length) map.fitBounds(pts);
+    setBusy(true, 'Loading path data (about 7 MB the first time, then from the browser cache)…');
+    const W = await loadWalk();
+    walkData = W;
+    const counts = draw(await queryByArea());   // all pedestrian ways in the data
+    const [s, w, n, e] = W.h.bbox;
+    map.fitBounds([[s, w], [n, e]]);
     setBusy(false, summary(counts));
   } catch (err) {
     setBusy(false, err.message);

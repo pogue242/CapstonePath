@@ -1,2 +1,7 @@
 data/city.json
 .Rhistory
+# compiled by tools/build_web_data.py (hosted copy lives in UrbanBlogs/vienna/)
+data/web/
+# downloaded GTFS feed and elevation tiles
+data/cache/
+tools/__pycache__/

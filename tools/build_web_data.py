@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""Compile the map's data into the compact files that pedestrian-map.html loads.
+
+Inputs
+  data/city.json            OSM ways from Overpass (`out geom`), the same file the page used to load directly
+  Terrarium elevation tiles  fetched once from AWS Open Data and kept in data/cache/dem/
+  Wiener Linien GTFS         fetched once and kept in data/cache/gtfs_wienerlinien.zip (or pass --gtfs)
+
+Outputs (data/web/)
+  bin/walk.<hash>.bin.gz  walkable network: nodes, ways, display categories and tags, per-node elevation
+  bin/transit.<hash>.bin.gz  stops, lines, trip patterns, a typical weekday / Saturday / Sunday timetable, transfers, shapes
+  manifest.json           which files are current; the page fetches it first, then the hashed files (cached for good,
+                          which is why they sit in their own folder: the host can mark bin/ immutable without the manifest)
+
+Both .bin files share one container format, read by `unpack()` in the page:
+  "CPW1" | u32 header length | header JSON | padding to 8 | sections (little-endian arrays, each padded to 8)
+The header's "sections" entry maps a name to {dtype, offset, length}, offset counted from the end of the padding.
+
+Usage
+  python tools/build_web_data.py                        # build data/web/
+  python tools/build_web_data.py --urbanblogs ~/urban_blogs/UrbanBlogs
+      also copy the page, Leaflet and data/web into <UrbanBlogs>/vienna/, ready to commit and push (Netlify deploys it)
+"""
+import argparse
+import collections
+import csv
+import datetime as dt
+import gzip
+import hashlib
+import io
+import json
+import math
+import shutil
+import sys
+import urllib.request
+import zipfile
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components, dijkstra
+from scipy.spatial import cKDTree
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE = ROOT / 'data' / 'cache'
+OUT = ROOT / 'data' / 'web'
+GTFS_URL = 'https://www.wienerlinien.at/ogd_realtime/doku/ogd/gtfs/gtfs.zip'
+DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'
+DEM_Z = 13
+UA = {'User-Agent': 'CapstonePath-build/1.0'}
+
+# ---- must match the page's rules (section 2 and 5 of pedestrian-map.html) ----
+PED = {'footway', 'pedestrian', 'path', 'steps'}
+NOT_WALKABLE = {'motorway', 'motorway_link', 'trunk', 'trunk_link', 'bridleway', 'proposed', 'construction',
+                'raceway', 'bus_guideway', 'escape'}
+CATS = ['', 'footway', 'pedestrian', 'path', 'steps', 'crossing', 'sidewalk']  # 0 = not drawn in the overview
+TAG_KEYS = ['name', 'highway', 'surface', 'width', 'incline', 'lit', 'wheelchair']
+F_STEPFREE_BLOCKED, F_BRIDGE_TUNNEL = 1, 2
+
+MAX_TRANSFER_M = 400   # footpaths between stops are precomputed up to this walking distance
+MAX_SNAP_M = 300       # a stop further than this from the walk network can't be reached on foot
+SHAPE_TOLERANCE_M = 3  # Douglas-Peucker tolerance for transit line shapes
+
+
+def is_ped(t): return t.get('highway') in PED
+def is_walkable(t):
+    h = t.get('highway')
+    return bool(h) and h not in NOT_WALKABLE and t.get('foot') != 'no' and t.get('access') != 'private'
+
+
+def category(t):
+    if not is_ped(t): return 0
+    h = t['highway']
+    if h == 'footway':
+        return CATS.index({'sidewalk': 'sidewalk', 'crossing': 'crossing'}.get(t.get('footway'), 'footway'))
+    return CATS.index(h)
+
+
+def haversine(lat1, lon1, lat2, lon2):
+    r = math.pi / 180
+    h = np.sin((lat2 - lat1) * r / 2) ** 2 + np.cos(lat1 * r) * np.cos(lat2 * r) * np.sin((lon2 - lon1) * r / 2) ** 2
+    return 2 * 6371000 * np.arcsin(np.sqrt(h))
+
+
+class Strings:
+    def __init__(self): self.list, self.idx = [''], {'': 0}
+    def __call__(self, s):
+        s = s or ''
+        if s not in self.idx: self.idx[s] = len(self.list); self.list.append(s)
+        return self.idx[s]
+
+
+def pack(header, arrays):
+    """Container format described in the module docstring."""
+    sections, chunks, off = {}, [], 0
+    for name, a in arrays.items():
+        a = np.ascontiguousarray(a)
+        assert a.dtype.byteorder in '<|=' and a.dtype.str[1:] in ('u1', 'i2', 'u2', 'i4', 'u4', 'f4', 'f8'), (name, a.dtype)
+        b = a.tobytes()
+        sections[name] = {'dtype': a.dtype.str[1:], 'offset': off, 'length': int(a.size)}
+        chunks.append(b + b'\0' * (-len(b) % 8))
+        off += len(chunks[-1])
+    hj = json.dumps({**header, 'sections': sections}, separators=(',', ':'), ensure_ascii=False).encode()
+    head = b'CPW1' + len(hj).to_bytes(4, 'little') + hj
+    return head + b'\0' * (-len(head) % 8) + b''.join(chunks)
+
+
+def fetch(url, dest):
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        print('  downloading', url)
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=300) as r, open(str(dest) + '.part', 'wb') as f:
+            shutil.copyfileobj(r, f)
+        Path(str(dest) + '.part').rename(dest)
+    return dest
+
+
+# ============================== walk network ==============================
+
+def dem_elevations(lat, lon):
+    """Ground elevation (m) at each point, bilinear on Terrarium z13 tiles (NaN where a tile is missing)."""
+    n = 2 ** DEM_Z
+    x = (lon + 180) / 360 * n
+    y = (1 - np.log(np.tan(np.radians(lat)) + 1 / np.cos(np.radians(lat))) / math.pi) / 2 * n
+    out = np.full(lat.shape, np.nan)
+    px, py = x * 256 - 0.5, y * 256 - 0.5  # pixel centres
+    x0, y0 = np.floor(px).astype(np.int64), np.floor(py).astype(np.int64)
+    fx, fy = px - x0, py - y0
+    tiles = {}
+
+    def tile(tx, ty):
+        if (tx, ty) not in tiles:
+            p = fetch(DEM_URL.format(z=DEM_Z, x=tx, y=ty), CACHE / 'dem' / str(DEM_Z) / str(tx) / f'{ty}.png')
+            rgb = np.asarray(Image.open(p).convert('RGB'), dtype=np.float64)
+            tiles[(tx, ty)] = rgb[..., 0] * 256 + rgb[..., 1] + rgb[..., 2] / 256 - 32768
+        return tiles[(tx, ty)]
+
+    def sample(gx, gy):  # global pixel coords -> elevation
+        tx, ty = gx // 256, gy // 256
+        v = np.empty(gx.shape)
+        for key in set(zip(tx.tolist(), ty.tolist())):
+            m = (tx == key[0]) & (ty == key[1])
+            v[m] = tile(*key)[gy[m] - key[1] * 256, gx[m] - key[0] * 256]
+        return v
+
+    out = (sample(x0, y0) * (1 - fx) * (1 - fy) + sample(x0 + 1, y0) * fx * (1 - fy)
+           + sample(x0, y0 + 1) * (1 - fx) * fy + sample(x0 + 1, y0 + 1) * fx * fy)
+    print(f'  elevation from {len(tiles)} DEM tiles: {np.nanmin(out):.0f}–{np.nanmax(out):.0f} m')
+    return out
+
+
+def build_walk(city_path):
+    print('Walk network from', city_path)
+    d = json.load(open(city_path))
+    ways = [e for e in d['elements'] if e.get('type') == 'way' and e.get('geometry') and e.get('nodes')]
+    ways = [w for w in ways if is_ped(w.get('tags', {})) or is_walkable(w.get('tags', {}))]
+
+    node_idx, lat, lon = {}, [], []
+    off, wnodes, cat, flags, ids, tags = [0], [], [], [], [], []
+    S = Strings()
+    for w in ways:
+        t = w.get('tags', {})
+        for nid, p in zip(w['nodes'], w['geometry']):
+            if p is None: continue  # never happens in a full `out geom`, but Overpass can clip
+            if nid not in node_idx:
+                node_idx[nid] = len(lat); lat.append(p['lat']); lon.append(p['lon'])
+            wnodes.append(node_idx[nid])
+        off.append(len(wnodes))
+        c = category(t)
+        cat.append(c)
+        f = 0
+        if (t.get('highway') == 'steps' and t.get('ramp:wheelchair') != 'yes') or t.get('wheelchair') == 'no':
+            f |= F_STEPFREE_BLOCKED
+        if t.get('bridge', 'no') != 'no' or t.get('tunnel', 'no') != 'no':
+            f |= F_BRIDGE_TUNNEL
+        flags.append(f)
+        ids.append(w['id'])
+        tags.append([S(t.get(k)) if c else 0 for k in TAG_KEYS])  # popups are only shown for drawn ways
+    lat, lon = np.array(lat), np.array(lon)
+    off, wnodes = np.array(off, np.uint32), np.array(wnodes, np.uint32)
+    flags = np.array(flags, np.uint8)
+    assert max(ids) < 2 ** 32
+
+    # Elevation per way-node, so bridges and tunnels can use their own profile (ground elevation is wrong there):
+    # interpolate between the way's two ends by distance, as the page used to do at runtime.
+    node_ele = dem_elevations(lat, lon)
+    ele = node_ele[wnodes]
+    for wi in np.nonzero(flags & F_BRIDGE_TUNNEL)[0]:
+        a, b = off[wi], off[wi + 1]
+        if b - a < 2 or np.isnan(ele[a]) or np.isnan(ele[b - 1]): continue
+        seg = haversine(lat[wnodes[a:b - 1]], lon[wnodes[a:b - 1]], lat[wnodes[a + 1:b]], lon[wnodes[a + 1:b]])
+        cum = np.concatenate([[0], np.cumsum(seg)])
+        ele[a:b] = ele[a] + (ele[b - 1] - ele[a]) * cum / (cum[-1] or 1)
+    ele_dm = np.where(np.isnan(ele), -32768, np.round(ele * 10)).astype(np.int16)
+
+    walk = dict(lat=lat, lon=lon, off=off, wnodes=wnodes, flags=flags)
+    header = {
+        'kind': 'walk', 'format': 1, 'cats': CATS, 'tagKeys': TAG_KEYS, 'strings': S.list,
+        'osm_timestamp': d.get('osm3s', {}).get('timestamp_osm_base'),
+        'counts': {'nodes': len(lat), 'ways': len(ways), 'wayNodes': int(len(wnodes))},
+        'bbox': [float(lat.min()), float(lon.min()), float(lat.max()), float(lon.max())],
+    }
+    arrays = {
+        'nodeLat': np.round(lat * 1e7).astype(np.int32), 'nodeLon': np.round(lon * 1e7).astype(np.int32),
+        'wayOff': off, 'wayNodes': wnodes, 'wayEle': ele_dm,
+        'wayCat': np.array(cat, np.uint8), 'wayFlags': flags, 'wayId': np.array(ids, np.uint32),
+        'wayTags': np.array(tags, np.uint32).ravel(),
+    }
+    print(f'  {len(ways):,} ways, {len(lat):,} nodes')
+    return header, arrays, walk
+
+
+def walk_matrix(walk, step_free):
+    """Undirected walking graph in metres, as a scipy CSR matrix."""
+    off, wn = walk['off'], walk['wnodes']
+    keep = np.ones(len(wn), bool)
+    keep[off[:-1]] = False                      # an edge ends at every way-node except a way's first
+    wi = np.repeat(np.arange(len(off) - 1), np.diff(off))
+    if step_free: keep &= (walk['flags'][wi] & F_STEPFREE_BLOCKED) == 0
+    b = wn[keep]; a = wn[np.nonzero(keep)[0] - 1]
+    d = haversine(walk['lat'][a], walk['lon'][a], walk['lat'][b], walk['lon'][b])
+    d = np.maximum(d, 0.01)                     # scipy treats explicit zeros as missing edges
+    n = len(walk['lat'])
+    return coo_matrix((np.concatenate([d, d]), (np.concatenate([a, b]), np.concatenate([b, a]))), shape=(n, n)).tocsr()
+
+
+# ============================== transit ==============================
+
+def read_csv(z, name):
+    with z.open(name) as f:
+        yield from csv.DictReader(io.TextIOWrapper(f, encoding='utf-8-sig'))
+
+
+def secs(hms):
+    h, m, s = hms.split(':')
+    return int(h) * 3600 + int(m) * 60 + int(s)
+
+
+def austrian_holidays(year):
+    """Public holidays in Austria (Sunday timetable)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    easter = dt.date(year, (h + l - 7 * m + 114) // 31, (h + l - 7 * m + 114) % 31 + 1)
+    fixed = [(1, 1), (1, 6), (5, 1), (8, 15), (10, 26), (11, 1), (12, 8), (12, 25), (12, 26)]
+    return {dt.date(year, mo, da) for mo, da in fixed} | {easter + dt.timedelta(days=k) for k in (1, 39, 50, 60)}
+
+
+def day_type(day):
+    if day.weekday() == 6 or day in austrian_holidays(day.year): return 'sunday'
+    return 'saturday' if day.weekday() == 5 else 'weekday'
+
+
+def rdp(xy, tol):
+    """Douglas-Peucker; returns the indices of the points to keep."""
+    keep = np.zeros(len(xy), bool); keep[[0, -1]] = True
+    stack = [(0, len(xy) - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j <= i + 1: continue
+        p, q = xy[i], xy[j]
+        seg = q - p; L = np.hypot(*seg)
+        pts = xy[i + 1:j]
+        dist = np.abs(seg[0] * (pts[:, 1] - p[1]) - seg[1] * (pts[:, 0] - p[0])) / L if L > 0 else np.hypot(*(pts - p).T)
+        k = int(np.argmax(dist))
+        if dist[k] > tol:
+            keep[i + 1 + k] = True
+            stack += [(i, i + 1 + k), (i + 1 + k, j)]
+    return np.nonzero(keep)[0]
+
+
+def build_transit(gtfs_path, walk):
+    import pandas as pd
+    print('Transit from', gtfs_path)
+    z = zipfile.ZipFile(gtfs_path)
+    agencies = [r['agency_name'] for r in read_csv(z, 'agency.txt')]
+    routes = {r['route_id']: r for r in read_csv(z, 'routes.txt')}
+    cal = {r['service_id']: r for r in read_csv(z, 'calendar.txt')}
+    exc = collections.defaultdict(dict)
+    for r in read_csv(z, 'calendar_dates.txt'): exc[r['service_id']][r['date']] = r['exception_type']
+    trips = {r['trip_id']: r for r in read_csv(z, 'trips.txt')}
+
+    days = sorted({d for r in cal.values() for d in (r['start_date'], r['end_date'])} | {d for e in exc.values() for d in e})
+    first, last = (dt.datetime.strptime(days[0], '%Y%m%d').date(), dt.datetime.strptime(days[-1], '%Y%m%d').date())
+    wdname = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+
+    def active(day):
+        ds = day.strftime('%Y%m%d')
+        s = {sid for sid, r in cal.items() if r['start_date'] <= ds <= r['end_date'] and r[wdname[day.weekday()]] == '1'}
+        for sid, e in exc.items():
+            if ds in e: (s.add if e[ds] == '1' else s.discard)(sid)
+        return frozenset(s)
+
+    # A representative day per day type: the most common set of running services among that type's dates
+    # (so a one-off holiday or construction week doesn't get picked), latest date on ties.
+    by_type = collections.defaultdict(list)
+    day = first
+    while day <= last:
+        s = active(day)
+        if s: by_type[day_type(day)].append((day, s))
+        day += dt.timedelta(days=1)
+    ref = {}
+    for t in ('weekday', 'saturday', 'sunday'):
+        counts = collections.Counter(s for _, s in by_type[t])
+        best = max(counts.values())
+        ref[t] = max((d, s) for d, s in by_type[t] if counts[s] == best)
+        print(f'  {t}: {ref[t][0]} ({len(ref[t][1])} services, runs on {best} of {len(by_type[t])} {t} dates)')
+
+    want = {tid for tid, r in trips.items() if any(r['service_id'] in s for _, s in ref.values())}
+    parts = []
+    with z.open('stop_times.txt') as f:
+        for ch in pd.read_csv(f, usecols=['trip_id', 'arrival_time', 'departure_time', 'stop_id', 'stop_sequence', 'shape_dist_traveled'],
+                              dtype={'trip_id': str, 'stop_id': str, 'arrival_time': str, 'departure_time': str}, chunksize=2_000_000):
+            parts.append(ch[ch.trip_id.isin(want)])
+    st = pd.concat(parts).sort_values(['trip_id', 'stop_sequence']).reset_index(drop=True)
+    to_s = lambda col: (lambda p: p[0].astype(int) * 3600 + p[1].astype(int) * 60 + p[2].astype(int))(st[col].str.split(':', expand=True))
+    st['arr'], st['dep'] = to_s('arrival_time'), to_s('departure_time')
+    print(f'  {len(want):,} trips, {len(st):,} stop times on the reference days')
+
+    # ---- stops and stations (a station groups platforms by the first three parts of the DHID, e.g. at:49:1664) ----
+    stops_all = {r['stop_id']: r for r in read_csv(z, 'stops.txt')}
+    used = sorted(set(st.stop_id))
+    sidx = {s: i for i, s in enumerate(used)}
+    assert len(used) < 65535
+    S = Strings()
+    st_key = [':'.join(s.split(':')[:3]) for s in used]
+    stations = sorted(set(st_key))
+    stn_idx = {k: i for i, k in enumerate(stations)}
+    slat = np.array([float(stops_all[s]['stop_lat']) for s in used]); slon = np.array([float(stops_all[s]['stop_lon']) for s in used])
+    stop_station = np.array([stn_idx[k] for k in st_key], np.uint16)
+    stn_names, stn_lat, stn_lon = [], [], []
+    for k in stations:
+        m = [i for i, kk in enumerate(st_key) if kk == k]
+        stn_names.append(S(collections.Counter(stops_all[used[i]]['stop_name'] for i in m).most_common(1)[0][0]))
+        stn_lat.append(slat[m].mean()); stn_lon.append(slon[m].mean())
+
+    # ---- snap stops to the main walk network ----
+    A = walk_matrix(walk, False)
+    ncomp, lab = connected_components(A, directed=False)
+    main = np.nonzero(lab == np.bincount(lab).argmax())[0]
+    k0 = math.cos(math.radians(48.2))
+    proj = lambda la, lo: np.c_[la * 111320, lo * 111320 * k0]
+    dist, nn = cKDTree(proj(walk['lat'][main], walk['lon'][main])).query(proj(slat, slon))
+    stop_node = np.where(dist <= MAX_SNAP_M, main[nn], -1).astype(np.int32)
+    print(f'  {len(used):,} stops in {len(stations):,} stations; {np.sum(stop_node < 0)} are more than {MAX_SNAP_M} m from the walk network')
+
+    # ---- footpaths between stops, on the real walk network, with and without stairs ----
+    def footpaths(G):
+        nodes = np.unique(stop_node[stop_node >= 0])
+        at_node = collections.defaultdict(list)
+        for i, n in enumerate(stop_node):
+            if n >= 0: at_node[n].append(i)
+        out = {}
+        for b in range(0, len(nodes), 32):
+            D = dijkstra(G, directed=False, indices=nodes[b:b + 32], limit=MAX_TRANSFER_M)
+            sub = D[:, nodes]
+            for r, c in zip(*np.nonzero(np.isfinite(sub))):
+                for i in at_node[nodes[b + r]]:
+                    for j in at_node[nodes[c]]:
+                        if i != j: out[(i, j)] = sub[r, c]
+        return out
+    fp = footpaths(A)
+    fp_sf = footpaths(walk_matrix(walk, True))
+    pairs = sorted(fp)
+    fp_off = np.zeros(len(used) + 1, np.uint32)
+    for i, _ in pairs: fp_off[i + 1] += 1
+    fp_off = np.cumsum(fp_off).astype(np.uint32)
+    fp_to = np.array([j for _, j in pairs], np.uint16)
+    fp_d = np.array([min(65534, round(fp[p])) for p in pairs], np.uint16)
+    fp_dsf = np.array([min(65534, round(fp_sf[p])) if p in fp_sf else 65535 for p in pairs], np.uint16)
+    print(f'  {len(pairs):,} transfer footpaths up to {MAX_TRANSFER_M} m ({int(np.sum(fp_dsf == 65535)):,} need stairs)')
+
+    # ---- lines (a line = short name + type + colour; the feed repeats route_ids per timetable period) ----
+    line_key, lines = {}, []
+    def line_of(route_id):
+        r = routes[route_id]
+        typ = int(r['route_type'])
+        color = r['route_color'] or {0: 'C00808', 1: '888888', 3: '0A295D'}.get(typ, '0A295D')
+        key = (r['route_short_name'], typ, color)
+        if key not in line_key:
+            line_key[key] = len(lines)
+            lines.append({'name': r['route_short_name'], 'type': typ, 'color': '#' + color,
+                          'text': '#' + (r['route_text_color'] or 'FFFFFF')})
+        return line_key[key]
+
+    # ---- shapes used by the kept trips ----
+    shape_ids = {trips[t]['shape_id'] for t in want if trips[t]['shape_id']}
+    with z.open('shapes.txt') as f:
+        sh = pd.read_csv(f, dtype={'shape_id': str})
+    sh = sh[sh.shape_id.isin(shape_ids)].sort_values(['shape_id', 'shape_pt_sequence'])
+    shapes, shape_idx = [], {}
+    for sid, g in sh.groupby('shape_id', sort=False):
+        la, lo, dd = g.shape_pt_lat.to_numpy(), g.shape_pt_lon.to_numpy(), g.shape_dist_traveled.to_numpy()
+        k = rdp(proj(la, lo), SHAPE_TOLERANCE_M)
+        shape_idx[sid] = len(shapes); shapes.append((la[k], lo[k], dd[k]))
+
+    # ---- trip patterns (same line, headsign, shape and stop list) and time profiles (offsets from first departure) ----
+    pat_key, pats, prof_key, profs = {}, [], {}, []
+    day_trips = {t: [] for t in ref}
+    bounds = np.r_[0, np.nonzero(st.trip_id.to_numpy()[1:] != st.trip_id.to_numpy()[:-1])[0] + 1, len(st)]
+    tid_col, stop_col = st.trip_id.to_numpy(), st.stop_id.to_numpy()
+    arr_col, dep_col, sd_col = st.arr.to_numpy(), st.dep.to_numpy(), st.shape_dist_traveled.to_numpy()
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        if b - a < 2: continue
+        tr = trips[tid_col[a]]
+        stops_seq = tuple(sidx[s] for s in stop_col[a:b])
+        shp = shape_idx.get(tr['shape_id'], -1)
+        key = (line_of(tr['route_id']), tr['trip_headsign'], shp, stops_seq)
+        if key not in pat_key:
+            vtx = []
+            if shp >= 0:
+                vtx = np.clip(np.searchsorted(shapes[shp][2], sd_col[a:b]), 0, len(shapes[shp][2]) - 1).tolist()
+                vtx = np.maximum.accumulate(vtx).tolist()
+            pat_key[key] = len(pats); pats.append((key, vtx))
+        t0 = int(dep_col[a])
+        prof = tuple(int(x) - t0 for x in arr_col[a:b]) + tuple(int(x) - t0 for x in dep_col[a:b])
+        if prof not in prof_key: prof_key[prof] = len(profs); profs.append(prof)
+        for t, (_, svc) in ref.items():
+            if tr['service_id'] in svc: day_trips[t].append((t0, pat_key[key], prof_key[prof]))
+
+    arrays = {
+        'stopLat': np.round(slat * 1e7).astype(np.int32), 'stopLon': np.round(slon * 1e7).astype(np.int32),
+        'stopStation': stop_station, 'stopNode': stop_node,
+        'stationName': np.array(stn_names, np.uint32),
+        'stationLat': np.round(np.array(stn_lat) * 1e7).astype(np.int32), 'stationLon': np.round(np.array(stn_lon) * 1e7).astype(np.int32),
+        'fpOff': fp_off, 'fpTo': fp_to, 'fpDist': fp_d, 'fpDistStepFree': fp_dsf,
+        'patOff': np.cumsum([0] + [len(k[3]) for k, _ in pats]).astype(np.uint32),
+        'patStops': np.array([s for k, _ in pats for s in k[3]], np.uint16),
+        'patVtx': np.array([v for k, vt in pats for v in (vt or [0] * len(k[3]))], np.uint32),
+        'patLine': np.array([k[0] for k, _ in pats], np.uint16),
+        'patHeadsign': np.array([S(k[1]) for k, _ in pats], np.uint32),
+        'patShape': np.array([k[2] for k, _ in pats], np.int32),
+        'profOff': np.cumsum([0] + [len(p) // 2 for p in profs]).astype(np.uint32),
+        'profArr': np.array([x for p in profs for x in p[:len(p) // 2]], np.int32),
+        'profDep': np.array([x for p in profs for x in p[len(p) // 2:]], np.int32),
+        'shpOff': np.cumsum([0] + [len(s[0]) for s in shapes]).astype(np.uint32),
+        'shpLat': np.round(np.concatenate([s[0] for s in shapes]) * 1e7).astype(np.int32),
+        'shpLon': np.round(np.concatenate([s[1] for s in shapes]) * 1e7).astype(np.int32),
+    }
+    for t, lst in day_trips.items():
+        lst.sort()
+        arrays[f'trip_{t}_start'] = np.array([x[0] for x in lst], np.int32)
+        arrays[f'trip_{t}_pat'] = np.array([x[1] for x in lst], np.uint32)
+        arrays[f'trip_{t}_prof'] = np.array([x[2] for x in lst], np.uint32)
+
+    # Lines layer: for each line and direction, the shape most trips use.
+    use = collections.Counter()
+    for lst in day_trips.values():
+        for _, p, _ in lst:
+            (li, hs, shp, _), _ = pats[p]
+            if shp >= 0: use[(li, shp)] += 1
+    for li, line in enumerate(lines):
+        mine = sorted(((n, shp) for (l2, shp), n in use.items() if l2 == li), reverse=True)
+        line['shapes'] = [shp for _, shp in mine[:2]]
+    header = {
+        'kind': 'transit', 'format': 1, 'strings': S.list, 'lines': lines, 'agencies': agencies,
+        'feed': {'url': GTFS_URL, 'from': first.isoformat(), 'to': last.isoformat(), 'license': 'CC BY 4.0, Wiener Linien'},
+        'dayTypes': {t: {'date': d.isoformat(), 'trips': len(day_trips[t])} for t, (d, _) in ref.items()},
+        'maxTransferM': MAX_TRANSFER_M,
+        'counts': {'stops': len(used), 'stations': len(stations), 'patterns': len(pats), 'profiles': len(profs), 'shapes': len(shapes)},
+    }
+    print(f'  {len(lines)} lines, {len(pats):,} patterns, {len(profs):,} time profiles, {len(shapes)} shapes')
+    return header, arrays
+
+
+# ============================== output ==============================
+
+def write(name, blob, out):
+    gz = gzip.compress(blob, compresslevel=9, mtime=0)
+    fn = f'bin/{name}.{hashlib.sha256(gz).hexdigest()[:12]}.bin.gz'
+    (out / fn).write_bytes(gz)
+    print(f'  {fn}: {len(blob) / 1e6:.1f} MB raw, {len(gz) / 1e6:.1f} MB gzipped')
+    return fn
+
+
+def publish(ub):
+    dest = ub / 'vienna'
+    print('Copying the page into', dest)
+    for sub in ('vendor', 'data'):
+        shutil.rmtree(dest / sub, ignore_errors=True)
+    (dest / 'data').mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / 'pedestrian-map.html', dest / 'index.html')
+    shutil.copytree(ROOT / 'vendor', dest / 'vendor')
+    shutil.copytree(OUT, dest / 'data' / 'web')
+    (dest / 'README.txt').write_text(
+        'Generated by CapstonePath (tools/build_web_data.py --urbanblogs) - do not edit here.\n\n'
+        'index.html is CapstonePath\'s pedestrian-map.html; data/web/ is its compiled walk network and Wiener Linien timetable.\n'
+        'Eleventy copies this folder as-is (see .eleventy.js). Rebuild in a CapstonePath checkout, then commit this folder.\n')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--city', default=ROOT / 'data' / 'city.json', type=Path)
+    ap.add_argument('--gtfs', type=Path, help='GTFS zip (default: download Wiener Linien\'s feed into data/cache/)')
+    ap.add_argument('--refresh-gtfs', action='store_true', help='download the GTFS feed again')
+    ap.add_argument('--urbanblogs', type=Path, help='UrbanBlogs checkout to copy the finished page into (as /vienna/)')
+    a = ap.parse_args()
+
+    gtfs = a.gtfs
+    if not gtfs:
+        gtfs = CACHE / 'gtfs_wienerlinien.zip'
+        if a.refresh_gtfs and gtfs.exists(): gtfs.unlink()
+        fetch(GTFS_URL, gtfs)
+
+    wh, wa, walk = build_walk(a.city)
+    th, ta = build_transit(gtfs, walk)
+
+    shutil.rmtree(OUT / 'bin', ignore_errors=True)
+    (OUT / 'bin').mkdir(parents=True)
+    files = {'walk': write('walk', pack(wh, wa), OUT), 'transit': write('transit', pack(th, ta), OUT)}
+    manifest = {'generated_at': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'), 'files': files,
+                'osm_timestamp': wh['osm_timestamp'], 'gtfs': th['feed'], 'dayTypes': th['dayTypes']}
+    (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=1))
+    if a.urbanblogs: publish(a.urbanblogs.expanduser())
+
+
+if __name__ == '__main__':
+    sys.exit(main())
