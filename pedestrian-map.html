@@ -167,6 +167,7 @@ legend.onAdd = () => {
       t.on, transitGroups[key]);
   }
   L.DomEvent.disableClickPropagation(div);
+  L.DomEvent.on(div, 'click', L.DomEvent.stopPropagation); // see the itinerary panel: never let a click reach the map
   return div;
 };
 legend.addTo(map);
@@ -850,6 +851,10 @@ itin.onAdd = () => {
   const d = L.DomUtil.create('div', 'itin');
   d.hidden = true;
   L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d);
+  // Also stop clicks outright. Leaflet's own check walks up from the clicked element to find the control, but option
+  // cards and preference buttons rebuild the panel while handling the click, so that element is already detached and
+  // the click used to fall through to the map, where "Pick on map" took it as a new point.
+  L.DomEvent.on(d, 'click', L.DomEvent.stopPropagation);
   return d;
 };
 itin.addTo(map);
