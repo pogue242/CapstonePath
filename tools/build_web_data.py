@@ -238,7 +238,8 @@ def secs(hms):
 
 
 def austrian_holidays(year):
-    """Public holidays in Austria (Sunday timetable)."""
+    """Austria's 13 federal public holidays, as {date: name}; Wiener Linien runs its Sunday timetable on all of them.
+    Keep in step with austrianHolidays() in pedestrian-map.html, which also shows the names."""
     a, b, c = year % 19, year // 100, year % 100
     d, e = b // 4, b % 4
     f = (b + 8) // 25
@@ -248,8 +249,12 @@ def austrian_holidays(year):
     l = (32 + 2 * e + 2 * i - h - k) % 7
     m = (a + 11 * h + 22 * l) // 451
     easter = dt.date(year, (h + l - 7 * m + 114) // 31, (h + l - 7 * m + 114) % 31 + 1)
-    fixed = [(1, 1), (1, 6), (5, 1), (8, 15), (10, 26), (11, 1), (12, 8), (12, 25), (12, 26)]
-    return {dt.date(year, mo, da) for mo, da in fixed} | {easter + dt.timedelta(days=k) for k in (1, 39, 50, 60)}
+    days = {dt.date(year, 1, 1): 'Neujahr', dt.date(year, 1, 6): 'Heilige Drei Könige', dt.date(year, 5, 1): 'Staatsfeiertag',
+            dt.date(year, 8, 15): 'Mariä Himmelfahrt', dt.date(year, 10, 26): 'Nationalfeiertag', dt.date(year, 11, 1): 'Allerheiligen',
+            dt.date(year, 12, 8): 'Mariä Empfängnis', dt.date(year, 12, 25): 'Christtag', dt.date(year, 12, 26): 'Stefanitag'}
+    for k, name in ((1, 'Ostermontag'), (39, 'Christi Himmelfahrt'), (50, 'Pfingstmontag'), (60, 'Fronleichnam')):
+        days[easter + dt.timedelta(days=k)] = name
+    return days
 
 
 def day_type(day):

@@ -548,21 +548,46 @@ function viennaNow() {
     day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map(x => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
 }
-function austrianHolidays(y) { // public holidays, which run the Sunday timetable
+// Austria's 13 federal public holidays (Feiertagsruhegesetz), as date -> [German name, English name]. Wiener Linien runs
+// its Sunday timetable on every one of them, whatever the weekday (checked against the GTFS feed for 2025-26).
+// Good Friday is not on the list: it stopped being a public holiday in 2019, and the feed runs weekday service on it.
+// Keep in step with austrian_holidays() in tools/build_web_data.py.
+function austrianHolidays(y) {
   const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
   const g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4;
   const l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
   const easter = Date.UTC(y, Math.floor((h + l - 7 * m + 114) / 31) - 1, (h + l - 7 * m + 114) % 31 + 1);
   const iso = t => new Date(t).toISOString().slice(0, 10);
-  const fixed = ['01-01', '01-06', '05-01', '08-15', '10-26', '11-01', '12-08', '12-25', '12-26'].map(md => `${y}-${md}`);
-  return new Set([...fixed, ...[1, 39, 50, 60].map(n => iso(easter + n * 864e5))]);
+  return new Map([
+    [`${y}-01-01`, ['Neujahr', "New Year's Day"]],
+    [`${y}-01-06`, ['Heilige Drei Könige', 'Epiphany']],
+    [iso(easter + 1 * 864e5), ['Ostermontag', 'Easter Monday']],
+    [`${y}-05-01`, ['Staatsfeiertag', 'Labour Day']],
+    [iso(easter + 39 * 864e5), ['Christi Himmelfahrt', 'Ascension Day']],
+    [iso(easter + 50 * 864e5), ['Pfingstmontag', 'Whit Monday']],
+    [iso(easter + 60 * 864e5), ['Fronleichnam', 'Corpus Christi']],
+    [`${y}-08-15`, ['Mariä Himmelfahrt', 'Assumption Day']],
+    [`${y}-10-26`, ['Nationalfeiertag', 'Austrian National Day']],
+    [`${y}-11-01`, ['Allerheiligen', "All Saints' Day"]],
+    [`${y}-12-08`, ['Mariä Empfängnis', 'Immaculate Conception']],
+    [`${y}-12-25`, ['Christtag', 'Christmas Day']],
+    [`${y}-12-26`, ['Stefanitag', "St. Stephen's Day"]],
+  ]);
 }
 function parseWhen(value) {
   const [date, time = '00:00'] = (value || viennaNow()).split('T');
   const [hh, mm] = time.split(':').map(Number);
   const wd = new Date(date + 'T12:00:00Z').getUTCDay();
-  const day = wd === 0 || austrianHolidays(+date.slice(0, 4)).has(date) ? 'sunday' : wd === 6 ? 'saturday' : 'weekday';
-  return { date, day, t: hh * 3600 + mm * 60 };
+  const holiday = austrianHolidays(+date.slice(0, 4)).get(date) || null;
+  const day = wd === 0 || holiday ? 'sunday' : wd === 6 ? 'saturday' : 'weekday';
+  return { date, day, holiday, t: hh * 3600 + mm * 60 };
+}
+// e.g. "Tue 8 Dec is a public holiday (Mariä Empfängnis, Immaculate Conception), so Sunday times apply."
+function holidayNote(when) {
+  if (!when.holiday) return '';
+  const label = new Date(when.date + 'T12:00:00Z').toLocaleDateString('en-GB', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short' });
+  const [de, en] = when.holiday;
+  return `${label.replace(',', '')} is a public holiday (${de}, ${en}), so Sunday times apply.`;
 }
 const DAY_LABEL = { weekday: 'weekday', saturday: 'Saturday', sunday: 'Sunday / holiday' };
 const hhmm = s => { s = Math.round(s / 60); return `${String(Math.floor(s / 60) % 24).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
@@ -725,7 +750,7 @@ function stationPopup(T, k, stops) {
   const chips = [...lines.values()].sort((x, y) => x.type - y.type || x.name.localeCompare(y.name, undefined, { numeric: true })).map(lineChip).join(' ');
   return `<b>${escapeHtml(T.h.strings[a.stationName[k]])}</b><br>${chips}<br>` +
     (rows.length ? `<table class="deps">${rows.join('')}</table>` : '<span class="muted">No departures in the next hour.</span>') +
-    `<div class="muted">Scheduled, typical ${DAY_LABEL[day]} from ${hhmm(when.t)} (not live)</div>`;
+    `<div class="muted">${when.holiday ? escapeHtml(holidayNote(when)) + '<br>' : ''}Scheduled, typical ${DAY_LABEL[day]} from ${hhmm(when.t)} (not live)</div>`;
 }
 
 /* ---------- 10. Origin / destination: search boxes first, map clicks as an option ---------- */
@@ -841,7 +866,7 @@ function drawTransit({ W, T, A, B, walk, r, o }, when) {
   itinEl.innerHTML = `<h3>${mins(total)} · arrive ${hhmm(r.arrive)}</h3>` +
     `<div class="muted">Leave ${hhmm(when.t)} · ${rides - 1 ? rides - 1 + ' change' + (rides > 2 ? 's' : '') : 'no changes'}` +
     `${walk ? ` · walking alone: ${mins(walk.seconds)}` : ''}</div><ol>${items.join('')}</ol>` +
-    `<div class="muted">Scheduled times for a typical ${DAY_LABEL[day]} (Wiener Linien timetable of ${T.h.dayTypes[day].date}), not live. ` +
+    `<div class="muted">${when.holiday ? escapeHtml(holidayNote(when)) + ' ' : ''}Scheduled times for a typical ${DAY_LABEL[day]} (Wiener Linien timetable of ${T.h.dayTypes[day].date}), not live. ` +
     `Wiener Linien only: S-Bahn and regional trains aren't included.${o.stepFree ? ' Step-free applies to the walking parts; the feed has no vehicle or platform accessibility data.' : ''}</div>`;
   itinEl.hidden = false;
   return total;
@@ -863,12 +888,14 @@ async function doRoute() {
         addLine(res.walk.path.map(i => [res.W.lat[i], res.W.lon[i]]), WALK_STYLE);
         map.fitBounds(routeLines[0].getBounds(), { padding: [50, 50] });
         setBusy(false, `Walking is fastest: ${(res.walk.meters / 1000).toFixed(2)} km, about ${mins(res.walk.seconds)}` +
-          `${flags ? ' (' + flags + ')' : ''}. No transit connection beats it at ${hhmm(when.t)} on a typical ${DAY_LABEL[when.day]}.`);
+          `${flags ? ' (' + flags + ')' : ''}. No transit connection beats it at ${hhmm(when.t)} on a typical ${DAY_LABEL[when.day]}.` +
+          (when.holiday ? ' ' + holidayNote(when) : ''));
         return;
       }
       const total = drawTransit(res, when);
       map.fitBounds(L.featureGroup(routeLines).getBounds(), { padding: [50, 50] });
-      setBusy(false, `Walk + transit: ${mins(total)}, arriving ${hhmm(res.r.arrive)}${flags ? ' (' + flags + ')' : ''}. See the panel for the steps.`);
+      setBusy(false, `Walk + transit: ${mins(total)}, arriving ${hhmm(res.r.arrive)}${flags ? ' (' + flags + ')' : ''}. See the panel for the steps.` +
+        (when.holiday ? ' ' + holidayNote(when) : ''));
       return;
     }
     setBusy(true, 'Loading the walkable network and routing…');
