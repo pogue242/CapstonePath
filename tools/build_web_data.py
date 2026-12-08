@@ -55,7 +55,9 @@ GTFS_URL = 'https://www.wienerlinien.at/ogd_realtime/doku/ogd/gtfs/gtfs.zip'
 # Needs a Transitland API key in the TRANSITLAND_API_KEY environment variable; without one the build skips rail.
 TRANSITLAND_API = 'https://transit.land/api/v2/rest'
 RAIL_FEED = 'f-oebb~at'
-RAIL_ATTRIBUTION = 'Data source: Mobilitätsverbünde Österreich OG - data.mobilitaetsverbuende.at'
+# Both credits are required: the feed's licence names Mobilitätsverbünde Österreich, and Transitland's terms (accepted by
+# downloading through its API) ask for attribution to Transitland too. The page shows both in the map's credits.
+RAIL_ATTRIBUTION = 'Data source: Mobilitätsverbünde Österreich OG - data.mobilitaetsverbuende.at, via Transitland (transit.land)'
 # Train categories kept (by the prefix of the line name): S-Bahn and regional trains. Long-distance trains (RJ, RJX,
 # IC, EC, NJ, WESTbahn...) are left out, since they need other tickets. Only stops inside the city limits are used.
 RAIL_CATEGORIES = ('S', 'R', 'REX', 'CJX')
