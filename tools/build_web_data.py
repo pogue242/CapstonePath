@@ -266,10 +266,11 @@ def day_type(day):
     return 'saturday' if day.weekday() == 5 else 'weekday'
 
 
-def rdp(xy, tol):
-    """Douglas-Peucker; returns the indices of the points to keep."""
-    keep = np.zeros(len(xy), bool); keep[[0, -1]] = True
-    stack = [(0, len(xy) - 1)]
+def rdp(xy, tol, force=()):
+    """Douglas-Peucker; returns the indices of the points to keep. Points in `force` are always kept."""
+    keep = np.zeros(len(xy), bool); keep[[0, -1]] = True; keep[list(force)] = True
+    fixed = np.nonzero(keep)[0]
+    stack = list(zip(fixed[:-1], fixed[1:]))
     while stack:
         i, j = stack.pop()
         if j <= i + 1: continue
@@ -398,17 +399,6 @@ def build_transit(gtfs_path, walk):
                           'text': '#' + (r['route_text_color'] or 'FFFFFF')})
         return line_key[key]
 
-    # ---- shapes used by the kept trips ----
-    shape_ids = {trips[t]['shape_id'] for t in want if trips[t]['shape_id']}
-    with z.open('shapes.txt') as f:
-        sh = pd.read_csv(f, dtype={'shape_id': str})
-    sh = sh[sh.shape_id.isin(shape_ids)].sort_values(['shape_id', 'shape_pt_sequence'])
-    shapes, shape_idx = [], {}
-    for sid, g in sh.groupby('shape_id', sort=False):
-        la, lo, dd = g.shape_pt_lat.to_numpy(), g.shape_pt_lon.to_numpy(), g.shape_dist_traveled.to_numpy()
-        k = rdp(proj(la, lo), SHAPE_TOLERANCE_M)
-        shape_idx[sid] = len(shapes); shapes.append((la[k], lo[k], dd[k]))
-
     # ---- trip patterns (same line, headsign, shape and stop list) and time profiles (offsets from first departure) ----
     pat_key, pats, prof_key, profs = {}, [], {}, []
     day_trips = {t: [] for t in ref}
@@ -419,19 +409,41 @@ def build_transit(gtfs_path, walk):
         if b - a < 2: continue
         tr = trips[tid_col[a]]
         stops_seq = tuple(sidx[s] for s in stop_col[a:b])
-        shp = shape_idx.get(tr['shape_id'], -1)
-        key = (line_of(tr['route_id']), tr['trip_headsign'], shp, stops_seq)
+        key = (line_of(tr['route_id']), tr['trip_headsign'], tr['shape_id'] or None, stops_seq)
         if key not in pat_key:
-            vtx = []
-            if shp >= 0:
-                vtx = np.clip(np.searchsorted(shapes[shp][2], sd_col[a:b]), 0, len(shapes[shp][2]) - 1).tolist()
-                vtx = np.maximum.accumulate(vtx).tolist()
-            pat_key[key] = len(pats); pats.append((key, vtx))
+            pat_key[key] = len(pats); pats.append((key, sd_col[a:b].astype(float)))  # each stop's distance along the shape
         t0 = int(dep_col[a])
         prof = tuple(int(x) - t0 for x in arr_col[a:b]) + tuple(int(x) - t0 for x in dep_col[a:b])
         if prof not in prof_key: prof_key[prof] = len(profs); profs.append(prof)
         for t, (_, svc) in ref.items():
             if tr['service_id'] in svc: day_trips[t].append((t0, pat_key[key], prof_key[prof]))
+
+    # ---- shapes, with every stop's exact position inserted as a vertex ----
+    # A ride is drawn as the shape between its two stops' vertices, so each stop needs a vertex exactly where it sits on
+    # the shape: interpolated at its shape_dist_traveled, and exempt from simplification. (Using the nearest existing
+    # vertex instead overshot the stop by up to a few hundred metres where simplification had thinned a straight street.)
+    stop_dists = collections.defaultdict(set)
+    for (_, _, sid, _), dists in pats:
+        if sid: stop_dists[sid].update(dists.tolist())
+    with z.open('shapes.txt') as f:
+        sh = pd.read_csv(f, dtype={'shape_id': str})
+    sh = sh[sh.shape_id.isin(stop_dists)].sort_values(['shape_id', 'shape_pt_sequence'])
+    shapes, shape_idx, stop_vtx = [], {}, {}
+    for sid, g in sh.groupby('shape_id', sort=False):
+        la, lo, dd = g.shape_pt_lat.to_numpy(), g.shape_pt_lon.to_numpy(), g.shape_dist_traveled.to_numpy().astype(float)
+        dd = np.maximum.accumulate(dd)                              # np.interp needs non-decreasing distances
+        sd = np.clip(sorted(stop_dists[sid]), dd[0], dd[-1])
+        ins = np.searchsorted(dd, sd, side='right')                 # stop points go after any vertex at the same distance
+        la2, lo2 = np.insert(la, ins, np.interp(sd, dd, la)), np.insert(lo, ins, np.interp(sd, dd, lo))
+        dd2 = np.insert(dd, ins, sd)
+        at = ins + np.arange(len(ins))                              # where the inserted stop points ended up
+        k = rdp(proj(la2, lo2), SHAPE_TOLERANCE_M, force=at)
+        pos = np.searchsorted(k, at)                                # their index after simplification
+        shape_idx[sid] = len(shapes); shapes.append((la2[k], lo2[k], dd2[k]))
+        stop_vtx[sid] = dict(zip(np.round(sorted(stop_dists[sid]), 3).tolist(), pos.tolist()))
+    pat_shape = [shape_idx.get(sid, -1) for (_, _, sid, _), _ in pats]
+    pat_vtx = [[stop_vtx[sid][round(x, 3)] for x in dists.tolist()] if sid in shape_idx else [0] * len(dists)
+               for (_, _, sid, _), dists in pats]
 
     arrays = {
         'stopLat': np.round(slat * 1e7).astype(np.int32), 'stopLon': np.round(slon * 1e7).astype(np.int32),
@@ -441,10 +453,10 @@ def build_transit(gtfs_path, walk):
         'fpOff': fp_off, 'fpTo': fp_to, 'fpDist': fp_d, 'fpDistStepFree': fp_dsf,
         'patOff': np.cumsum([0] + [len(k[3]) for k, _ in pats]).astype(np.uint32),
         'patStops': np.array([s for k, _ in pats for s in k[3]], np.uint16),
-        'patVtx': np.array([v for k, vt in pats for v in (vt or [0] * len(k[3]))], np.uint32),
+        'patVtx': np.array([v for vt in pat_vtx for v in vt], np.uint32),
         'patLine': np.array([k[0] for k, _ in pats], np.uint16),
         'patHeadsign': np.array([S(k[1]) for k, _ in pats], np.uint32),
-        'patShape': np.array([k[2] for k, _ in pats], np.int32),
+        'patShape': np.array(pat_shape, np.int32),
         'profOff': np.cumsum([0] + [len(p) // 2 for p in profs]).astype(np.uint32),
         'profArr': np.array([x for p in profs for x in p[:len(p) // 2]], np.int32),
         'profDep': np.array([x for p in profs for x in p[len(p) // 2:]], np.int32),
@@ -462,8 +474,7 @@ def build_transit(gtfs_path, walk):
     use = collections.Counter()
     for lst in day_trips.values():
         for _, p, _ in lst:
-            (li, hs, shp, _), _ = pats[p]
-            if shp >= 0: use[(li, shp)] += 1
+            if pat_shape[p] >= 0: use[(pats[p][0][0], pat_shape[p])] += 1
     for li, line in enumerate(lines):
         mine = sorted(((n, shp) for (l2, shp), n in use.items() if l2 == li), reverse=True)
         line['shapes'] = [shp for _, shp in mine[:2]]

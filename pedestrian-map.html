@@ -701,7 +701,8 @@ const stationName = (T, s) => T.h.strings[T.a.stationName[T.a.stopStation[s]]];
 const stopLL = (T, s) => [T.a.stopLat[s] / 1e7, T.a.stopLon[s] / 1e7];
 const lineChip = l => `<span class="chip" style="background:${l.color};color:${l.text}">${escapeHtml(l.name)}</span>`;
 
-// Geometry of a ride: the trip's shape between the two stops (straight stop-to-stop lines if it has none).
+// Geometry of a ride: the trip's shape between the two stops (straight stop-to-stop lines if it has none). The build
+// script puts a vertex exactly where each stop sits on its shape, so the slice starts and ends at the stops.
 function rideLatLngs(T, day, leg) {
   const a = T.a, p = a[`trip_${day}_pat`][leg.trip], po = a.patOff[p], shp = a.patShape[p];
   if (shp < 0) {
@@ -711,7 +712,7 @@ function rideLatLngs(T, day, leg) {
   }
   const pts = [], v0 = a.shpOff[shp];
   for (let v = a.patVtx[po + leg.i]; v <= a.patVtx[po + leg.j]; v++) pts.push([a.shpLat[v0 + v] / 1e7, a.shpLon[v0 + v] / 1e7]);
-  return [stopLL(T, leg.from), ...pts, stopLL(T, leg.to)];
+  return pts;
 }
 
 /* ---------- 9b. Transit layers: lines, stations, departures ---------- */
