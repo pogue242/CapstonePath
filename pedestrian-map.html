@@ -99,12 +99,12 @@ if (location.protocol === 'file:') {
 
 /* ---------- 2. Path categories (what counts as "pedestrian") ---------- */
 const CATEGORIES = {
-  footway:    { label: 'Footways',            color: '#d1495b', weight: 2.5, on: true  },
-  pedestrian: { label: 'Pedestrian streets',  color: '#6a4c93', weight: 3,   on: true  },
-  path:       { label: 'Paths',               color: '#2e8b57', weight: 2.5, on: true  },
-  steps:      { label: 'Steps',               color: '#e08e0b', weight: 3,   on: true,  dash: '4 4' },
-  crossing:   { label: 'Crossings',           color: '#2b7bb9', weight: 2,   on: true },
-  sidewalk:   { label: 'Sidewalks', color: '#3d3c3f', weight: 1.5, on: true }
+  footway:    { label: 'Footways',            color: '#d1495b', weight: 2.5, on: false },
+  pedestrian: { label: 'Pedestrian streets',  color: '#6a4c93', weight: 3,   on: false },
+  path:       { label: 'Paths',               color: '#2e8b57', weight: 2.5, on: false },
+  steps:      { label: 'Steps',               color: '#e08e0b', weight: 3,   on: false,  dash: '4 4' },
+  crossing:   { label: 'Crossings',           color: '#2b7bb9', weight: 2,   on: false},
+  sidewalk:   { label: 'Sidewalks', color: '#3d3c3f', weight: 1.5, on: false}
 };
 const groups = {};
 for (const key in CATEGORIES) {
@@ -114,7 +114,7 @@ for (const key in CATEGORIES) {
 
 // Transit layers (filled in once the timetable has loaded). GTFS route_type: 0 tram, 1 metro, 3 bus.
 const TRANSIT = {
-  ubahn:    { label: 'U-Bahn',   on: true  },
+  ubahn:    { label: 'U-Bahn',   on: false },
   tram:     { label: 'Tram',     on: false },
   bus:      { label: 'Bus',      on: false },
   stations: { label: 'Stations', on: false }
@@ -128,16 +128,23 @@ const lineGroup = type => (type === 1 ? 'ubahn' : type === 0 ? 'tram' : 'bus');
 
 /* ---------- 3. Legend with on/off toggles ---------- */
 const legend = L.control({ position: 'bottomright' });
+const pathBoxes = {}; // category -> its legend checkbox
+// Every layer starts off. Asking for paths explicitly ("Show paths", "Load current view") turns the path layers on.
+function showPathLayers() {
+  for (const key in CATEGORIES) { pathBoxes[key].checked = true; groups[key].addTo(map); }
+}
 legend.onAdd = () => {
   const div = L.DomUtil.create('div', 'legend');
   const row = (html, on, layer) => {
     const r = L.DomUtil.create('label', '', div);
     r.innerHTML = `<input type="checkbox" ${on ? 'checked' : ''}>` + html;
-    r.querySelector('input').addEventListener('change', e => e.target.checked ? layer.addTo(map) : map.removeLayer(layer));
+    const box = r.querySelector('input');
+    box.addEventListener('change', e => e.target.checked ? layer.addTo(map) : map.removeLayer(layer));
+    return box;
   };
   for (const key in CATEGORIES) {
     const c = CATEGORIES[key];
-    row(`<span class="swatch ${c.dash ? 'dashed' : ''}" style="border-color:${c.color}"></span>${c.label}`, c.on, groups[key]);
+    pathBoxes[key] = row(`<span class="swatch ${c.dash ? 'dashed' : ''}" style="border-color:${c.color}"></span>${c.label}`, c.on, groups[key]);
   }
   L.DomUtil.create('div', 'head', div).textContent = 'Transit';
   const sw = { ubahn: '#e3000f', tram: '#c00808', bus: '#0a295d' };
@@ -317,6 +324,7 @@ document.getElementById('search').addEventListener('submit', async e => {
     map.fitBounds([[s, w], [n, ea]]);
     await loadWalk();
     setBusy(false, summary(draw(await queryByBbox(s, w, n, ea))));
+    showPathLayers();
   } catch (err) {
     setBusy(false, err.message);
   }
@@ -329,6 +337,7 @@ document.getElementById('view').addEventListener('click', async () => {
     await loadWalk();
     const b = map.getBounds();
     setBusy(false, summary(draw(await queryByBbox(b.getSouth(), b.getWest(), b.getNorth(), b.getEast()))));
+    showPathLayers();
   } catch (err) {
     setBusy(false, err.message);
   }
@@ -341,6 +350,8 @@ document.getElementById('view').addEventListener('click', async () => {
 const WALK_SPEED = 1.39; // m/s, about 5 km/h
 const MAX_SNAP = 300;    // m from a point to the network
 const routeLayer = L.layerGroup().addTo(map);
+// Routes get their own pane so they stay above the path and transit layers, whenever those are switched on.
+map.createPane('routes').style.zIndex = 420; // overlayPane is 400; the city limits sit above at 450
 let routeMode = false; // "Pick on map" mode
 
 const haversine = (a, b) => {
@@ -828,7 +839,7 @@ async function resolve(which) {
   return ll;
 }
 
-const addLine = (latlngs, style) => { const l = L.polyline(latlngs, style).addTo(routeLayer); routeLines.push(l); return l; };
+const addLine = (latlngs, style) => { const l = L.polyline(latlngs, { pane: 'routes', ...style }).addTo(routeLayer); routeLines.push(l); return l; };
 const WALK_STYLE = { color: '#0b6ef3', weight: 6, opacity: 0.85 };
 
 function drawTransit({ W, T, A, B, walk, r, o }, when) {
@@ -851,7 +862,7 @@ function drawTransit({ W, T, A, B, walk, r, o }, when) {
       addLine(rideLatLngs(T, day, leg), { color: line.color, weight: 7, opacity: 0.9 })
         .bindTooltip(`${line.name} → ${T.h.strings[a.patHeadsign[p]]}`, { sticky: true });
       for (const s of [leg.from, leg.to]) {
-        const m = L.circleMarker(stopLL(T, s), { radius: 5, color: line.color, weight: 3, fillColor: '#fff', fillOpacity: 1 });
+        const m = L.circleMarker(stopLL(T, s), { pane: 'routes', radius: 5, color: line.color, weight: 3, fillColor: '#fff', fillOpacity: 1 });
         routeLayer.addLayer(m); routeLines.push(m);
       }
       const wait = leg.dep - t;
@@ -939,16 +950,29 @@ map.on('click', e => {
   else statusEl.textContent = which === 'A' ? 'Now click the destination (B).' : 'Now click the origin (A).';
 });
 
-/* ---------- 11. Autoload the overview on page load ---------- */
+/* ---------- 11. City limits, always shown: a solid black outline above every other layer ---------- */
+const limitsPane = map.createPane('cityLimits');
+limitsPane.style.zIndex = 450;          // above paths, transit and routes (overlayPane is 400), below markers
+limitsPane.style.pointerEvents = 'none'; // never steals clicks from the map or the paths
+const cityLimits = (async () => {
+  const m = await getManifest();
+  if (!m.files.boundary) return null;
+  const geo = JSON.parse(new TextDecoder().decode(await gunzip(await fetchCached(DATA_DIR + m.files.boundary))));
+  return L.geoJSON(geo, { pane: 'cityLimits', interactive: false, style: { color: '#000', weight: 3, opacity: 1, fill: false } }).addTo(map);
+})().catch(err => { console.warn('City limits unavailable:', err); return null; });
+cityLimits.then(layer => { if (layer) map.fitBounds(layer.getBounds()); });
+
+/* ---------- 12. Load the network on page load (layers start off; the legend turns them on) ---------- */
 (async () => {
   try {
     setBusy(true, 'Loading path data (about 7 MB the first time, then from the browser cache)…');
     const W = await loadWalk();
     walkData = W;
-    const counts = draw(await queryByArea());   // all pedestrian ways in the data
-    const [s, w, n, e] = W.h.bbox;
-    map.fitBounds([[s, w], [n, e]]);
-    setBusy(false, summary(counts));
+    const counts = draw(await queryByArea());   // all pedestrian ways, drawn into the (hidden) layers
+    if (!(await cityLimits)) { const [s, w, n, e] = W.h.bbox; map.fitBounds([[s, w], [n, e]]); }
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    setBusy(false, `Ready: ${total.toLocaleString()} pedestrian ways loaded. Turn layers on in the legend, ` +
+      'or enter an origin and a destination to route.');
   } catch (err) {
     setBusy(false, err.message);
   }

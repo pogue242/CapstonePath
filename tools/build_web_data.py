@@ -8,6 +8,7 @@ Inputs
 
 Outputs (data/web/)
   bin/walk.<hash>.bin.gz  walkable network: nodes, ways, display categories and tags, per-node elevation
+  bin/boundary.<hash>.geojson  Vienna's city limits (OSM relation 109166, via Nominatim), drawn on the map at all times
   bin/transit.<hash>.bin.gz  stops, lines, trip patterns, a typical weekday / Saturday / Sunday timetable, transfers, shapes
   manifest.json           which files are current; the page fetches it first, then the hashed files (cached for good,
                           which is why they sit in their own folder: the host can mark bin/ immutable without the manifest)
@@ -49,6 +50,9 @@ GTFS_URL = 'https://www.wienerlinien.at/ogd_realtime/doku/ogd/gtfs/gtfs.zip'
 DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'
 DEM_Z = 13
 UA = {'User-Agent': 'CapstonePath-build/1.0'}
+# Vienna's administrative boundary, simplified to about 5 m (polygon_threshold is in degrees)
+BOUNDARY_URL = ('https://nominatim.openstreetmap.org/lookup?osm_ids=R109166&format=geojson'
+                '&polygon_geojson=1&polygon_threshold=0.00005')
 
 # ---- must match the page's rules (section 2 and 5 of pedestrian-map.html) ----
 PED = {'footway', 'pedestrian', 'path', 'steps'}
@@ -476,6 +480,17 @@ def build_transit(gtfs_path, walk):
 
 # ============================== output ==============================
 
+def build_boundary():
+    """Vienna's city limits as a small GeoJSON FeatureCollection (coordinates rounded to ~0.1 m)."""
+    d = json.loads(fetch(BOUNDARY_URL, CACHE / 'vienna_boundary.geojson').read_text())
+    f = d['features'][0]
+    assert f['properties'].get('osm_id') == 109166 and f['geometry']['type'] in ('Polygon', 'MultiPolygon'), f['properties']
+    rnd = lambda c: [round(c[0], 6), round(c[1], 6)] if isinstance(c[0], float) else [rnd(x) for x in c]
+    out = {'type': 'FeatureCollection', 'features': [{'type': 'Feature', 'geometry': {'type': f['geometry']['type'],
+           'coordinates': rnd(f['geometry']['coordinates'])}, 'properties': {'name': 'Wien', 'source': 'OpenStreetMap relation 109166'}}]}
+    return json.dumps(out, separators=(',', ':')).encode()
+
+
 def write(name, blob, out):
     gz = gzip.compress(blob, compresslevel=9, mtime=0)
     fn = f'bin/{name}.{hashlib.sha256(gz).hexdigest()[:12]}.bin.gz'
@@ -519,6 +534,10 @@ def main():
     shutil.rmtree(OUT / 'bin', ignore_errors=True)
     (OUT / 'bin').mkdir(parents=True)
     files = {'walk': write('walk', pack(wh, wa), OUT), 'transit': write('transit', pack(th, ta), OUT)}
+    bj = build_boundary()
+    files['boundary'] = fn = f'bin/boundary.{hashlib.sha256(bj).hexdigest()[:12]}.geojson'
+    (OUT / fn).write_bytes(bj)
+    print(f'  {fn}: {len(bj) / 1e3:.0f} kB')
     manifest = {'generated_at': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'), 'files': files,
                 'osm_timestamp': wh['osm_timestamp'], 'gtfs': th['feed'], 'dayTypes': th['dayTypes']}
     (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=1))
