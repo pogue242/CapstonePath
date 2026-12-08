@@ -31,8 +31,11 @@ import hashlib
 import io
 import json
 import math
+import os
+import re
 import shutil
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -47,6 +50,19 @@ ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / 'data' / 'cache'
 OUT = ROOT / 'data' / 'web'
 GTFS_URL = 'https://www.wienerlinien.at/ogd_realtime/doku/ogd/gtfs/gtfs.zip'
+# S-Bahn and regional rail: Mobilitätsverbünde Österreich's "Austrian rail (ÖBB and other rail operators)" GTFS, fetched
+# through Transitland's API (which mirrors it, licence: redistribution and derived products allowed, with attribution).
+# Needs a Transitland API key in the TRANSITLAND_API_KEY environment variable; without one the build skips rail.
+TRANSITLAND_API = 'https://transit.land/api/v2/rest'
+RAIL_FEED = 'f-oebb~at'
+RAIL_ATTRIBUTION = 'Data source: Mobilitätsverbünde Österreich OG - data.mobilitaetsverbuende.at'
+# Train categories kept (by the prefix of the line name): S-Bahn and regional trains. Long-distance trains (RJ, RJX,
+# IC, EC, NJ, WESTbahn...) are left out, since they need other tickets. Only stops inside the city limits are used.
+RAIL_CATEGORIES = ('S', 'R', 'REX', 'CJX')
+# Plus ÖBB's rail replacement buses (Schienenersatzverkehr, lines SV...), which run while a stretch is closed: in the
+# 2026 feed, for instance, they replace the S-Bahn trunk line through Wien Mitte and Rennweg.
+RAIL_REPLACEMENT = 'SV'
+RAIL_COLORS = {'S': '0067B1', 'R': '7B3F99', 'REX': '7B3F99', 'CJX': '7B3F99', 'SV': 'E07B00'}
 DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'
 DEM_Z = 13
 UA = {'User-Agent': 'CapstonePath-build/1.0'}
@@ -117,14 +133,80 @@ def pack(header, arrays):
     return head + b'\0' * (-len(head) % 8) + b''.join(chunks)
 
 
-def fetch(url, dest):
+def fetch(url, dest, headers=None):
+    """Download url to dest once (later calls reuse the file)."""
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
         print('  downloading', url)
-        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=300) as r, open(str(dest) + '.part', 'wb') as f:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={**UA, **(headers or {})}), timeout=600) as r, \
+                open(str(dest) + '.part', 'wb') as f:
             shutil.copyfileobj(r, f)
         Path(str(dest) + '.part').rename(dest)
     return dest
+
+
+def fetch_latest(url, dest):
+    """Download url to dest only if the server has a newer copy than the cached one (conditional GET on the
+    ETag / Last-Modified it sent last time). Falls back to the cached copy when offline."""
+    meta_path = Path(str(dest) + '.meta.json')
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() and dest.exists() else {}
+    cond = {k: v for k, v in (('If-None-Match', meta.get('etag')), ('If-Modified-Since', meta.get('last_modified'))) if v}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={**UA, **cond}), timeout=600) as r, \
+                open(str(dest) + '.part', 'wb') as f:
+            print('  downloading', url)
+            shutil.copyfileobj(r, f)
+            meta = {'etag': r.headers.get('ETag'), 'last_modified': r.headers.get('Last-Modified'),
+                    'fetched_at': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')}
+        Path(str(dest) + '.part').rename(dest)
+        meta_path.write_text(json.dumps(meta, indent=1))
+    except urllib.error.HTTPError as e:
+        if e.code != 304: raise
+        print(f'  {dest.name}: up to date (server copy unchanged since {meta.get("last_modified") or meta.get("fetched_at")})')
+    except urllib.error.URLError as e:
+        if not dest.exists(): raise
+        print(f'  {dest.name}: could not check for a newer version ({e.reason}); using the cached copy')
+    return dest
+
+
+def transitland(path, key):
+    req = urllib.request.Request(f'{TRANSITLAND_API}/{path}', headers={**UA, 'apikey': key})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.load(r)
+
+
+def fetch_rail_gtfs():
+    """The newest version of the rail feed, from Transitland. Asks every run which version is current, downloads
+    it only if it isn't cached yet (checking the file against the version's SHA-1), and removes older copies.
+    Returns (zip path, info) or (None, reason) when it can't (no API key, or offline with nothing cached)."""
+    key = os.environ.get('TRANSITLAND_API_KEY', '').strip()
+    cached = sorted(CACHE.glob(f'gtfs_{RAIL_FEED}_*.zip'), key=lambda p: p.stat().st_mtime)
+    if not key:
+        return (cached[-1], {'note': 'TRANSITLAND_API_KEY not set; using the cached version'}) if cached else \
+               (None, 'TRANSITLAND_API_KEY is not set, so S-Bahn and regional rail are left out')
+    try:
+        feed = transitland(f'feeds/{RAIL_FEED}', key)['feeds'][0]
+    except (urllib.error.URLError, KeyError, IndexError) as e:
+        if cached: return cached[-1], {'note': f'could not check Transitland ({e}); using the cached version'}
+        return None, f'could not reach Transitland ({e})'
+    lic = feed.get('license') or {}
+    if lic.get('redistribution_allowed') == 'no' or lic.get('create_derived_product') == 'no':
+        return None, f'the rail feed\'s licence no longer allows redistribution or derived products ({lic.get("url")})'
+    v = feed['feed_versions'][0]
+    dest = CACHE / f'gtfs_{RAIL_FEED}_{v["sha1"]}.zip'
+    if dest.exists():
+        print(f'  rail feed: up to date (version {v["sha1"][:10]}, fetched by Transitland {v["fetched_at"][:10]})')
+    else:
+        print(f'  rail feed: new version {v["sha1"][:10]} ({v.get("earliest_calendar_date")} to {v.get("latest_calendar_date")})')
+        fetch(f'{TRANSITLAND_API}/feed_versions/{v["sha1"]}/download', dest, headers={'apikey': key})
+        got = hashlib.sha1(dest.read_bytes()).hexdigest()
+        if got != v['sha1']:
+            dest.unlink()
+            raise SystemExit(f'rail feed download is corrupt (SHA-1 {got}, expected {v["sha1"]})')
+    for old in cached:
+        if old != dest: old.unlink()
+    return dest, {'name': feed.get('name'), 'version': v['sha1'], 'from': v.get('earliest_calendar_date'),
+                  'to': v.get('latest_calendar_date'), 'license': lic.get('url'), 'attribution': RAIL_ATTRIBUTION}
 
 
 # ============================== walk network ==============================
@@ -335,17 +417,28 @@ def write_gaps(gaps, used, slat, slon, stn_names, stop_station, S, stop_node, st
         wr.writeheader(); wr.writerows(rows)
 
 
-def build_transit(gtfs_path, walk):
-    import pandas as pd
-    print('Transit from', gtfs_path)
-    z = zipfile.ZipFile(gtfs_path)
-    agencies = [r['agency_name'] for r in read_csv(z, 'agency.txt')]
-    routes = {r['route_id']: r for r in read_csv(z, 'routes.txt')}
+def in_polygon(lon, lat, geom):
+    """Even-odd point-in-polygon test of many points against a GeoJSON (Multi)Polygon, holes included."""
+    lon, lat = np.asarray(lon, float), np.asarray(lat, float)
+    inside = np.zeros(len(lon), bool)
+    for poly in ([geom['coordinates']] if geom['type'] == 'Polygon' else geom['coordinates']):
+        for ring in poly:
+            r = np.asarray(ring, float)
+            for (x1, y1), (x2, y2) in zip(r[:-1], r[1:]):
+                c = np.nonzero((y1 > lat) != (y2 > lat))[0]
+                if len(c):
+                    xc = x1 + (lat[c] - y1) * (x2 - x1) / (y2 - y1)
+                    inside[c[lon[c] < xc]] ^= True
+    return inside
+
+
+def reference_days(z, prefer=None):
+    """A representative date and its running services for each day type: the most common set of running services among
+    that type's dates (so a one-off holiday or construction week doesn't get picked), latest date on ties. With prefer
+    (day type -> date, from the main feed), that date is used when this feed runs on it, so all feeds describe one day."""
     cal = {r['service_id']: r for r in read_csv(z, 'calendar.txt')}
     exc = collections.defaultdict(dict)
     for r in read_csv(z, 'calendar_dates.txt'): exc[r['service_id']][r['date']] = r['exception_type']
-    trips = {r['trip_id']: r for r in read_csv(z, 'trips.txt')}
-
     days = sorted({d for r in cal.values() for d in (r['start_date'], r['end_date'])} | {d for e in exc.values() for d in e})
     first, last = (dt.datetime.strptime(days[0], '%Y%m%d').date(), dt.datetime.strptime(days[-1], '%Y%m%d').date())
     wdname = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
@@ -357,8 +450,6 @@ def build_transit(gtfs_path, walk):
             if ds in e: (s.add if e[ds] == '1' else s.discard)(sid)
         return frozenset(s)
 
-    # A representative day per day type: the most common set of running services among that type's dates
-    # (so a one-off holiday or construction week doesn't get picked), latest date on ties.
     by_type = collections.defaultdict(list)
     day = first
     while day <= last:
@@ -367,12 +458,20 @@ def build_transit(gtfs_path, walk):
         day += dt.timedelta(days=1)
     ref = {}
     for t in ('weekday', 'saturday', 'sunday'):
+        same = [x for x in by_type[t] if prefer and x[0] == prefer.get(t)]
+        if same:
+            ref[t] = same[0]
+            print(f'  {t}: {ref[t][0]} ({len(ref[t][1])} services, same date as the main feed)')
+            continue
         counts = collections.Counter(s for _, s in by_type[t])
         best = max(counts.values())
         ref[t] = max((d, s) for d, s in by_type[t] if counts[s] == best)
         print(f'  {t}: {ref[t][0]} ({len(ref[t][1])} services, runs on {best} of {len(by_type[t])} {t} dates)')
+    return ref, first, last
 
-    want = {tid for tid, r in trips.items() if any(r['service_id'] in s for _, s in ref.values())}
+
+def read_stop_times(z, want):
+    import pandas as pd
     parts = []
     with z.open('stop_times.txt') as f:
         for ch in pd.read_csv(f, usecols=['trip_id', 'arrival_time', 'departure_time', 'stop_id', 'stop_sequence', 'shape_dist_traveled'],
@@ -381,10 +480,116 @@ def build_transit(gtfs_path, walk):
     st = pd.concat(parts).sort_values(['trip_id', 'stop_sequence']).reset_index(drop=True)
     to_s = lambda col: (lambda p: p[0].astype(int) * 3600 + p[1].astype(int) * 60 + p[2].astype(int))(st[col].str.split(':', expand=True))
     st['arr'], st['dep'] = to_s('arrival_time'), to_s('departure_time')
+    return st
+
+
+def read_shapes(z, ids, prefix=''):
+    import pandas as pd
+    parts = []
+    with z.open('shapes.txt') as f:
+        for ch in pd.read_csv(f, dtype={'shape_id': str}, chunksize=4_000_000):
+            parts.append(ch[ch.shape_id.isin(ids)])
+    sh = pd.concat(parts)
+    sh['shape_id'] = prefix + sh.shape_id
+    return sh
+
+
+def rail_step_free(z, stops, platforms):
+    """Step-free access to rail platforms, from the feed's pathways (station walkways, stairs, escalators, lifts):
+    platform -> [(lat, lon, seconds) of each station entrance reachable without stairs or escalators]; [] means there
+    is no step-free way in. Platforms the pathways don't cover are left out (OpenStreetMap decides for those)."""
+    if 'pathways.txt' not in z.namelist(): return {}
+    pw = list(read_csv(z, 'pathways.txt'))
+    ids = sorted({p[k] for p in pw for k in ('from_stop_id', 'to_stop_id')})
+    ix = {sid: i for i, sid in enumerate(ids)}
+    edge = {}
+    for p in pw:
+        if p['pathway_mode'] in ('2', '4'): continue          # stairs, escalator
+        a, b, t = ix[p['from_stop_id']], ix[p['to_stop_id']], max(1.0, float(p['traversal_time'] or 60))
+        for e in ([(a, b), (b, a)] if p['is_bidirectional'] == '1' else [(a, b)]): edge[e] = min(t, edge.get(e, t))
+    G = coo_matrix((list(edge.values()), ([e[0] for e in edge], [e[1] for e in edge])), shape=(len(ids),) * 2).tocsr()
+    ent = [i for i, sid in enumerate(ids) if stops.get(sid, {}).get('location_type') == '2']
+    plat = sorted(sid for sid in platforms if sid in ix)
+    if not plat or not ent: return {}
+    D = dijkstra(G, indices=[ix[sid] for sid in plat])[:, ent]
+    return {sid: [(float(stops[ids[ent[k]]]['stop_lat']), float(stops[ids[ent[k]]]['stop_lon']), float(row[k]))
+                  for k in np.nonzero(np.isfinite(row))[0]] for sid, row in zip(plat, D)}
+
+
+def load_rail(path, prefer, boundary, info):
+    """S-Bahn and regional trains from the Austrian rail feed, cut down to their stops inside Vienna: each trip keeps
+    its runs of two or more consecutive stops inside the city limits (a train that leaves and comes back becomes two
+    trips). IDs get an 'R:' prefix so they can't clash with Wiener Linien's."""
+    print('Rail from', path.name)
+    z = zipfile.ZipFile(path)
+    routes = {r['route_id']: r for r in read_csv(z, 'routes.txt')}
+    # By the line name (S1, REX7, CJX5...; long-distance lines are A1, A12...): many S-Bahn trips have no train number.
+    category = lambda rt: (re.match(r'[A-Za-z]+', rt['route_short_name'] or '') or [''])[0]
+    trips = {r['trip_id']: r for r in read_csv(z, 'trips.txt')
+             if (routes[r['route_id']]['route_type'], category(routes[r['route_id']])) in
+             {('2', c) for c in RAIL_CATEGORIES} | {('3', RAIL_REPLACEMENT)}}
+    ref, first, last = reference_days(z, prefer)
+    want = {tid for tid, r in trips.items() if any(r['service_id'] in svc for _, svc in ref.values())}
+    st = read_stop_times(z, want)
+    stops = {r['stop_id']: r for r in read_csv(z, 'stops.txt')}
+    ids = [sid for sid, r in stops.items() if r['stop_lat']]
+    inside_ids = set(np.array(ids)[in_polygon([float(stops[x]['stop_lon']) for x in ids],
+                                              [float(stops[x]['stop_lat']) for x in ids], boundary)])
+    inside = st.stop_id.isin(inside_ids).to_numpy()
+    tid = st.trip_id.to_numpy()
+    run = np.cumsum(np.r_[True, (tid[1:] != tid[:-1]) | (inside[1:] != inside[:-1])])
+    st = st.assign(run=run)[inside]
+    st = st[st.groupby('run').run.transform('size') >= 2].copy()
+    n_orig = st.trip_id.nunique()
+    st['trip_id'] = 'R:' + st.trip_id + '~' + st.run.astype(str)
+    st = st.drop(columns='run').reset_index(drop=True)
+    P = lambda x: 'R:' + x if x else x
+    out_trips = {}
+    for t in st.trip_id.unique():
+        r = trips[t[2:].rsplit('~', 1)[0]]
+        out_trips[t] = {**r, 'route_id': P(r['route_id']), 'service_id': P(r['service_id']), 'shape_id': P(r['shape_id'])}
+    used_agencies = {routes[r['route_id'][2:]]['agency_id'] for r in out_trips.values()}
+    platforms = set(st.stop_id)
+    sf = rail_step_free(z, stops, platforms)
+    print(f'  {n_orig:,} trains stop at least twice in Vienna ({len(out_trips):,} trips after cutting at the city limits), '
+          f'{len(platforms)} platforms; station data covers {sum(p in sf for p in platforms)}, '
+          f'{sum(1 for p in platforms if sf.get(p))} of them step-free')
+    return {
+        'zip': z, 'stop_times': st, 'trips': out_trips, 'routes': {P(k): v for k, v in routes.items()},
+        'ref': {t: (d, frozenset(P(x) for x in svc)) for t, (d, svc) in ref.items()},
+        # Station names without the 'Wien ' prefix ÖBB uses, like Wiener Linien's ('Wien Penzing' -> 'Penzing').
+        'stops': {sid: {**stops[sid], 'stop_name': re.sub(r'^Wien ', '', stops[sid]['stop_name'])} for sid in platforms},
+        'step_free': sf,
+        'agencies': [r['agency_name'] for r in read_csv(z, 'agency.txt') if r['agency_id'] in used_agencies],
+        'feed': {**{k: v for k, v in (info or {}).items() if k != 'note'}, 'attribution': RAIL_ATTRIBUTION,
+                 'from': first.isoformat(), 'to': last.isoformat(), 'categories': list(RAIL_CATEGORIES),
+                 'dates': {t: d.isoformat() for t, (d, _) in ref.items()}},
+    }
+
+
+def build_transit(gtfs_path, walk, rail_path=None, rail_info=None, boundary=None):
+    import pandas as pd
+    print('Transit from', gtfs_path)
+    z = zipfile.ZipFile(gtfs_path)
+    agencies = [r['agency_name'] for r in read_csv(z, 'agency.txt')]
+    routes = {r['route_id']: r for r in read_csv(z, 'routes.txt')}
+    trips = {r['trip_id']: r for r in read_csv(z, 'trips.txt')}
+    ref, first, last = reference_days(z)
+    want = {tid for tid, r in trips.items() if any(r['service_id'] in s for _, s in ref.values())}
+    st = read_stop_times(z, want)
     print(f'  {len(want):,} trips, {len(st):,} stop times on the reference days')
+    stops_all = {r['stop_id']: r for r in read_csv(z, 'stops.txt')}
+    wl_stops = set(stops_all)
+
+    rail = load_rail(rail_path, {t: d for t, (d, _) in ref.items()}, boundary, rail_info) if rail_path else None
+    if rail:
+        routes.update(rail['routes']); trips.update(rail['trips'])
+        for sid, r in rail['stops'].items(): stops_all.setdefault(sid, r)
+        ref = {t: (d, svc | rail['ref'][t][1]) for t, (d, svc) in ref.items()}
+        st = pd.concat([st, rail['stop_times']], ignore_index=True)
+        agencies += rail['agencies']
 
     # ---- stops and stations (a station groups platforms by the first three parts of the DHID, e.g. at:49:1664) ----
-    stops_all = {r['stop_id']: r for r in read_csv(z, 'stops.txt')}
     used = sorted(set(st.stop_id))
     sidx = {s: i for i, s in enumerate(used)}
     assert len(used) < 65535
@@ -397,7 +602,8 @@ def build_transit(gtfs_path, walk):
     stn_names, stn_lat, stn_lon = [], [], []
     for k in stations:
         m = [i for i, kk in enumerate(st_key) if kk == k]
-        stn_names.append(S(collections.Counter(stops_all[used[i]]['stop_name'] for i in m).most_common(1)[0][0]))
+        named = [i for i in m if used[i] in wl_stops] or m   # Wiener Linien's name where the station has its platforms
+        stn_names.append(S(collections.Counter(stops_all[used[i]]['stop_name'] for i in named).most_common(1)[0][0]))
         stn_lat.append(slat[m].mean()); stn_lon.append(slon[m].mean())
 
     # ---- snap stops to the main walk network ----
@@ -412,7 +618,7 @@ def build_transit(gtfs_path, walk):
 
     # ---- step-free: which stops OSM connects without stairs, and assumed lift links for U-Bahn platforms ----
     stop_types = collections.defaultdict(set)
-    route_type = {tid: int(routes[trips[tid]['route_id']]['route_type']) for tid in want}
+    route_type = {tid: int(routes[trips[tid]['route_id']]['route_type']) for tid in set(st.trip_id)}
     for tid, sid in zip(st.trip_id.to_numpy(), st.stop_id.to_numpy()): stop_types[sidx[sid]].add(route_type[tid])
     stop_lines = collections.defaultdict(set)
     for tid, sid in zip(st.trip_id.to_numpy(), st.stop_id.to_numpy()): stop_lines[sidx[sid]].add(routes[trips[tid]['route_id']]['route_short_name'])
@@ -432,6 +638,29 @@ def build_transit(gtfs_path, walk):
             stop_node_sf[i] = main_sf[k[0]]
             stop_lift_s[i] = round(d[0] / WALK_SPEED + LIFT_PENALTY_S)
         gaps.append((i, d[0] if linked else None))
+    stop_sf_src = np.where(stop_lift_s > 0, 1, 0).astype(np.uint8)  # 1 = assumed U-Bahn lift link, 2 = rail station data
+    # Rail platforms: the rail feed's station pathways say whether there is a step-free way in, and that beats OSM.
+    rail_blocked, n_rail_link = set(), 0
+    for i in np.nonzero([2 in stop_types[i] for i in range(len(used))])[0] if rail else []:
+        ents = rail['step_free'].get(used[i])
+        if ents is None: continue                      # not covered: OSM decides, as for trams and buses
+        if not ents:                                   # only stairs or escalators
+            stop_node_sf[i] = -1; rail_blocked.add(S.list[stn_names[stop_station[i]]]); continue
+        if reach_sf[i]: continue                       # OSM's footways already reach the platform step-free
+        best = None
+        for la, lo, secs in ents:                      # else join the step-free network at the best entrance
+            d, k = tree_sf.query(proj(np.array([la]), np.array([lo])))
+            if d[0] <= LIFT_LINK_MAX_M and (best is None or secs + d[0] / WALK_SPEED < best[0]):
+                best = (secs + d[0] / WALK_SPEED, main_sf[k[0]])
+        if best:
+            stop_node_sf[i], stop_lift_s[i], stop_sf_src[i] = best[1], round(best[0]), 2; n_rail_link += 1
+        else:
+            stop_node_sf[i] = -1
+    if rail:
+        print(f'  {sum(1 for t in rail["trips"].values() if rail["routes"][t["route_id"]]["route_type"] == "3"):,} of the rail trips '
+              f'are replacement buses')
+        print(f'  rail step-free: {n_rail_link} platforms joined through station entrances; no step-free access at '
+              f'{", ".join(sorted(rail_blocked)) or "none"}')
     n_ub = int(ubahn.sum())
     print(f'  step-free in OSM: {n_ub - len(gaps)} of {n_ub} U-Bahn platforms; assumed lift links for '
           f'{sum(g[1] is not None for g in gaps)} (see {GAPS_CSV.relative_to(ROOT)})')
@@ -469,12 +698,15 @@ def build_transit(gtfs_path, walk):
     def line_of(route_id):
         r = routes[route_id]
         typ = int(r['route_type'])
-        color = r['route_color'] or {0: 'C00808', 1: '888888', 3: '0A295D'}.get(typ, '0A295D')
+        cat = (re.match(r'[A-Za-z]+', r['route_short_name']) or [''])[0]
+        replacement = route_id.startswith('R:') and typ == 3 and cat == RAIL_REPLACEMENT
+        color = r.get('route_color') or (RAIL_COLORS.get(cat, '0067B1') if typ == 2 or replacement else
+                                         {0: 'C00808', 1: '888888', 3: '0A295D'}.get(typ, '0A295D'))
         key = (r['route_short_name'], typ, color)
         if key not in line_key:
             line_key[key] = len(lines)
             lines.append({'name': r['route_short_name'], 'type': typ, 'color': '#' + color,
-                          'text': '#' + (r['route_text_color'] or 'FFFFFF')})
+                          'text': '#' + (r.get('route_text_color') or 'FFFFFF'), **({'replacesRail': True} if replacement else {})})
         return line_key[key]
 
     # ---- trip patterns (same line, headsign, shape and stop list) and time profiles (offsets from first departure) ----
@@ -503,9 +735,9 @@ def build_transit(gtfs_path, walk):
     stop_dists = collections.defaultdict(set)
     for (_, _, sid, _), dists in pats:
         if sid: stop_dists[sid].update(dists.tolist())
-    with z.open('shapes.txt') as f:
-        sh = pd.read_csv(f, dtype={'shape_id': str})
-    sh = sh[sh.shape_id.isin(stop_dists)].sort_values(['shape_id', 'shape_pt_sequence'])
+    sh = [read_shapes(z, set(stop_dists))]
+    if rail: sh.append(read_shapes(rail['zip'], {k[2:] for k in stop_dists if k.startswith('R:')}, 'R:'))
+    sh = pd.concat(sh).sort_values(['shape_id', 'shape_pt_sequence'])
     shapes, shape_idx, stop_vtx = [], {}, {}
     for sid, g in sh.groupby('shape_id', sort=False):
         la, lo, dd = g.shape_pt_lat.to_numpy(), g.shape_pt_lon.to_numpy(), g.shape_dist_traveled.to_numpy().astype(float)
@@ -515,6 +747,8 @@ def build_transit(gtfs_path, walk):
         la2, lo2 = np.insert(la, ins, np.interp(sd, dd, la)), np.insert(lo, ins, np.interp(sd, dd, lo))
         dd2 = np.insert(dd, ins, sd)
         at = ins + np.arange(len(ins))                              # where the inserted stop points ended up
+        keep = (dd2 >= sd[0]) & (dd2 <= sd[-1])                     # only the stretch between the first and last stop
+        la2, lo2, dd2, at = la2[keep], lo2[keep], dd2[keep], (np.cumsum(keep) - 1)[at]  # (rail is cut at the city limits)
         k = rdp(proj(la2, lo2), SHAPE_TOLERANCE_M, force=at)
         pos = np.searchsorted(k, at)                                # their index after simplification
         shape_idx[sid] = len(shapes); shapes.append((la2[k], lo2[k], dd2[k]))
@@ -526,6 +760,7 @@ def build_transit(gtfs_path, walk):
     arrays = {
         'stopLat': np.round(slat * 1e7).astype(np.int32), 'stopLon': np.round(slon * 1e7).astype(np.int32),
         'stopStation': stop_station, 'stopNode': stop_node, 'stopNodeStepFree': stop_node_sf, 'stopLiftSecs': stop_lift_s,
+        'stopStepFreeSrc': stop_sf_src,
         'stationName': np.array(stn_names, np.uint32),
         'stationLat': np.round(np.array(stn_lat) * 1e7).astype(np.int32), 'stationLon': np.round(np.array(stn_lon) * 1e7).astype(np.int32),
         'fpOff': fp_off, 'fpTo': fp_to, 'fpDist': fp_d, 'fpDistStepFree': fp_dsf,
@@ -558,7 +793,9 @@ def build_transit(gtfs_path, walk):
         line['shapes'] = [shp for _, shp in mine[:2]]
     header = {
         'kind': 'transit', 'format': 1, 'strings': S.list, 'lines': lines, 'agencies': agencies,
-        'feed': {'url': GTFS_URL, 'from': first.isoformat(), 'to': last.isoformat(), 'license': 'CC BY 4.0, Wiener Linien'},
+        'feed': {'url': GTFS_URL, 'from': first.isoformat(), 'to': last.isoformat(), 'license': 'CC BY 4.0, Wiener Linien',
+                 'rail': rail and rail['feed']},
+        'railNoStepFree': sorted(rail_blocked),
         'dayTypes': {t: {'date': d.isoformat(), 'trips': len(day_trips[t])} for t, (d, _) in ref.items()},
         'maxTransferM': MAX_TRANSFER_M, 'liftPenaltyS': LIFT_PENALTY_S,
         'counts': {'stops': len(used), 'stations': len(stations), 'patterns': len(pats), 'profiles': len(profs), 'shapes': len(shapes)},
@@ -606,24 +843,24 @@ def publish(ub):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--city', default=ROOT / 'data' / 'city.json', type=Path)
-    ap.add_argument('--gtfs', type=Path, help='GTFS zip (default: download Wiener Linien\'s feed into data/cache/)')
-    ap.add_argument('--refresh-gtfs', action='store_true', help='download the GTFS feed again')
+    ap.add_argument('--gtfs', type=Path, help='Wiener Linien GTFS zip (default: the latest from Wiener Linien, cached in data/cache/)')
+    ap.add_argument('--fetch-only', action='store_true', help='only check for and download newer feeds, then stop')
     ap.add_argument('--urbanblogs', type=Path, help='UrbanBlogs checkout to copy the finished page into (as /vienna/)')
     a = ap.parse_args()
 
-    gtfs = a.gtfs
-    if not gtfs:
-        gtfs = CACHE / 'gtfs_wienerlinien.zip'
-        if a.refresh_gtfs and gtfs.exists(): gtfs.unlink()
-        fetch(GTFS_URL, gtfs)
+    print('Checking feeds')
+    gtfs = a.gtfs or fetch_latest(GTFS_URL, CACHE / 'gtfs_wienerlinien.zip')
+    rail, rail_info = fetch_rail_gtfs()
+    if rail is None: print('  rail feed skipped:', rail_info)
+    if a.fetch_only: return
 
     wh, wa, walk = build_walk(a.city)
-    th, ta = build_transit(gtfs, walk)
+    bj = build_boundary()
+    th, ta = build_transit(gtfs, walk, rail, rail_info if rail else None, json.loads(bj)['features'][0]['geometry'])
 
     shutil.rmtree(OUT / 'bin', ignore_errors=True)
     (OUT / 'bin').mkdir(parents=True)
     files = {'walk': write('walk', pack(wh, wa), OUT), 'transit': write('transit', pack(th, ta), OUT)}
-    bj = build_boundary()
     files['boundary'] = fn = f'bin/boundary.{hashlib.sha256(bj).hexdigest()[:12]}.geojson'
     (OUT / fn).write_bytes(bj)
     print(f'  {fn}: {len(bj) / 1e3:.0f} kB')

@@ -101,7 +101,8 @@ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   crossOrigin: true,
   referrerPolicy: 'strict-origin-when-cross-origin',
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · ' +
-    'Transit: <a href="https://www.data.gv.at/katalog/dataset/wiener-linien-fahrplandaten-gtfs-wien">Wiener Linien</a> (CC BY 4.0) · ' +
+    'Transit: <a href="https://www.data.gv.at/katalog/dataset/wiener-linien-fahrplandaten-gtfs-wien">Wiener Linien</a> (CC BY 4.0), ' +
+    'rail: <a href="https://data.mobilitaetsverbuende.at">Mobilitätsverbünde Österreich OG</a> · ' +
     'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>'
 }).addTo(map);
 
@@ -125,9 +126,10 @@ for (const key in CATEGORIES) {
   if (CATEGORIES[key].on) groups[key].addTo(map);
 }
 
-// Transit layers (filled in once the timetable has loaded). GTFS route_type: 0 tram, 1 metro, 3 bus.
+// Transit layers (filled in once the timetable has loaded). GTFS route_type: 0 tram, 1 metro, 2 rail, 3 bus.
 const TRANSIT = {
   ubahn:    { label: 'U-Bahn',   on: false },
+  rail:     { label: 'S-Bahn & regional trains', on: false },
   tram:     { label: 'Tram',     on: false },
   bus:      { label: 'Bus',      on: false },
   stations: { label: 'Stations', on: false }
@@ -137,7 +139,8 @@ for (const key in TRANSIT) {
   transitGroups[key] = L.layerGroup();
   if (TRANSIT[key].on) transitGroups[key].addTo(map);
 }
-const lineGroup = type => (type === 1 ? 'ubahn' : type === 0 ? 'tram' : 'bus');
+// ÖBB's rail replacement buses (replacesRail) go with the trains they stand in for.
+const lineGroup = l => (l.type === 1 ? 'ubahn' : l.type === 2 || l.replacesRail ? 'rail' : l.type === 0 ? 'tram' : 'bus');
 
 /* ---------- 3. Legend with on/off toggles ---------- */
 const legend = L.control({ position: 'bottomright' });
@@ -160,7 +163,7 @@ legend.onAdd = () => {
     pathBoxes[key] = row(`<span class="swatch ${c.dash ? 'dashed' : ''}" style="border-color:${c.color}"></span>${c.label}`, c.on, groups[key]);
   }
   L.DomUtil.create('div', 'head', div).textContent = 'Transit';
-  const sw = { ubahn: '#e3000f', tram: '#c00808', bus: '#0a295d' };
+  const sw = { ubahn: '#e3000f', rail: '#0067b1', tram: '#c00808', bus: '#0a295d' };
   for (const key in TRANSIT) {
     const t = TRANSIT[key];
     row((key === 'stations' ? '<span class="dot"></span>' : `<span class="swatch" style="border-color:${sw[key]}"></span>`) + t.label,
@@ -763,9 +766,12 @@ const stationName = (T, s) => T.h.strings[T.a.stationName[T.a.stopStation[s]]];
 // platforms to them; for step-free routing those platforms join the station's step-free network through an assumed
 // lift link instead (stopLiftSecs > 0). Built by tools/build_web_data.py, which also lists them in data/step_free_gaps.csv.
 const stopNodeOf = (T, s, opt) => (opt.stepFree ? T.a.stopNodeStepFree : T.a.stopNode)[s];
-const assumesLift = (T, s, opt) => opt.stepFree && s >= 0 && T.a.stopLiftSecs[s] > 0;
+const assumesLift = (T, s, opt) => opt.stepFree && s >= 0 && T.a.stopStepFreeSrc[s] === 1;
+// Rail platforms that OSM doesn't connect step-free but ÖBB's station data does (a lift to a station entrance).
+const railLift = (T, s, opt) => opt.stepFree && s >= 0 && T.a.stopStepFreeSrc[s] === 2;
 const stopLL = (T, s) => [T.a.stopLat[s] / 1e7, T.a.stopLon[s] / 1e7];
-const lineChip = l => `<span class="chip" style="background:${l.color};color:${l.text}">${escapeHtml(l.name)}</span>`;
+const lineChip = l => `<span class="chip" style="background:${l.color};color:${l.text}"` +
+  `${l.replacesRail ? ' title="Rail replacement bus"' : ''}>${escapeHtml(l.name)}</span>`;
 
 // Geometry of a ride: the trip's shape between the two stops (straight stop-to-stop lines if it has none). The build
 // script puts a vertex exactly where each stop sits on its shape, so the slice starts and ends at the stops.
@@ -785,11 +791,12 @@ function rideLatLngs(T, day, leg) {
 loadTransit().then(T => {
   const a = T.a;
   for (const line of T.h.lines) {
-    const grp = lineGroup(line.type), weight = line.type === 1 ? 5 : line.type === 0 ? 3 : 2;
+    const grp = lineGroup(line), weight = line.type === 1 ? 5 : line.type === 2 ? 4 : line.type === 0 ? 3 : 2;
     for (const shp of line.shapes) {
       const pts = [];
       for (let v = a.shpOff[shp]; v < a.shpOff[shp + 1]; v++) pts.push([a.shpLat[v] / 1e7, a.shpLon[v] / 1e7]);
-      L.polyline(pts, { color: line.color, weight, opacity: line.type === 1 ? 0.9 : 0.7, interactive: false })
+      L.polyline(pts, { color: line.color, weight, opacity: line.type === 1 || line.type === 2 ? 0.9 : 0.7, interactive: false,
+                        dashArray: line.replacesRail ? '6 6' : null })
         .bindTooltip(line.name, { sticky: true }).addTo(transitGroups[grp]);
     }
   }
@@ -931,11 +938,13 @@ function drawOption(res, opt, when) {
       const p = from !== to && walkPath(W, from, to, o);
       if (p) addLine(p.path.map(i => [W.lat[i], W.lon[i]]), { ...WALK_STYLE, weight: 5, dashArray: '2 8', lineCap: 'round' });
       const viaLift = [leg.fromStop, leg.toStop].filter(s => assumesLift(T, s, o));
+      const viaRail = [leg.fromStop, leg.toStop].some(s => railLift(T, s, o));
       for (const s of viaLift) lifts.add(stationName(T, s));
-      if (leg.seconds >= 30 || leg.fromStop < 0 || leg.toStop < 0 || viaLift.length) {
+      if (leg.seconds >= 30 || leg.fromStop < 0 || leg.toStop < 0 || viaLift.length || viaRail) {
         const target = leg.toStop < 0 ? 'your destination' : escapeHtml(stationName(T, leg.toStop));
         items.push(`<li>Walk ${mins(leg.seconds)} to ${target}${p ? ` <span class="muted">(${Math.round(p.meters)} m)</span>` : ''}` +
-          `${viaLift.length ? '<br><span class="muted">using the station lift (assumed, see below)</span>' : ''}</li>`);
+          `${viaLift.length ? '<br><span class="muted">using the station lift (assumed, see below)</span>' : ''}` +
+          `${viaRail ? '<br><span class="muted">using the station\'s step-free way in (lift, per ÖBB station data)</span>' : ''}</li>`);
       }
       t += leg.seconds;
     } else {
@@ -950,7 +959,7 @@ function drawOption(res, opt, when) {
       items.push(`<li>${lineChip(line)} towards ${escapeHtml(T.h.strings[a.patHeadsign[p]])}<br>` +
         `${hhmm(leg.dep)} ${escapeHtml(stationName(T, leg.from))} → ${hhmm(leg.arr)} ${escapeHtml(stationName(T, leg.to))}` +
         `<br><span class="muted">${leg.j - leg.i} stop${leg.j - leg.i === 1 ? '' : 's'}, ${mins(leg.arr - leg.dep)}` +
-        `${wait >= 60 ? ` · wait ${mins(wait)}` : ''}</span></li>`);
+        `${wait >= 60 ? ` · wait ${mins(wait)}` : ''}${line.replacesRail ? ' · rail replacement bus' : ''}</span></li>`);
       t = leg.arr;
     }
   }
@@ -985,8 +994,13 @@ function showOptions(res, when, pref, index = 0) {
       `<button type="button" class="pref${k === pref ? ' active' : ''}" data-pref="${k}">${v.label}</button>`).join('')}</div>` +
     `<div class="muted">${opts.length} option${opts.length > 1 ? 's' : ''} leaving after ${hhmm(when.t)}</div>${cards}` +
     `<h3>${hhmm(sel.leave)}–${hhmm(sel.arrive)} · ${mins(sel.arrive - sel.leave)}</h3><ol>${steps}</ol>` +
-    `<div class="muted">${when.holiday ? escapeHtml(holidayNote(when)) + ' ' : ''}Scheduled times for a typical ${DAY_LABEL[day]} (Wiener Linien timetable of ${T.h.dayTypes[day].date}), not live. ` +
-    `Wiener Linien only: S-Bahn and regional trains aren't included.${o.stepFree ? ' Step-free applies to the walking parts; the feed has no vehicle or platform accessibility data.' : ''}` +
+    `<div class="muted">${when.holiday ? escapeHtml(holidayNote(when)) + ' ' : ''}Scheduled times for a typical ${DAY_LABEL[day]} (timetables of ${T.h.dayTypes[day].date}), not live. ` +
+    (T.h.feed.rail ? 'S-Bahn and regional trains (ÖBB timetable) are included up to the city limits; long-distance trains aren\'t. '
+                   : 'Wiener Linien only: S-Bahn and regional trains aren\'t included. ') +
+    (o.stepFree ? 'Step-free: walking and U-Bahn stations per OpenStreetMap and Wiener Linien' +
+      (T.h.feed.rail ? `; S-Bahn platforms per ÖBB station data${T.h.railNoStepFree.length ? `, which lists no step-free access at ` +
+        `${T.h.railNoStepFree.map(escapeHtml).join(', ')} (avoided)` : ''}` : '') +
+      '. Whether a vehicle is low-floor isn\'t in the data.' : '') +
     (lifts.size ? ` Assumes the lifts at ${[...lifts].map(escapeHtml).join(', ')}: Wiener Linien says every U-Bahn station has them, ` +
       `but OpenStreetMap doesn't yet connect ${lifts.size > 1 ? 'these platforms' : 'this platform'} to a lift. Lifts can be out of service; check before you travel.` : '') +
     '</div>';
