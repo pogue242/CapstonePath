@@ -133,7 +133,7 @@ const TRANSIT = {
   rail:     { label: 'S-Bahn & regional trains', on: false },
   tram:     { label: 'Tram',     on: false },
   bus:      { label: 'Bus',      on: false },
-  stations: { label: 'Stations', on: false }
+  stations: { label: 'Stations (of the modes shown)', on: false }
 };
 const transitGroups = {};
 for (const key in TRANSIT) {
@@ -142,6 +142,13 @@ for (const key in TRANSIT) {
 }
 // ÖBB's rail replacement buses (replacesRail) go with the trains they stand in for.
 const lineGroup = l => (l.type === 1 ? 'ubahn' : l.type === 2 || l.replacesRail ? 'rail' : l.type === 0 ? 'tram' : 'bus');
+// The Stations layer only shows stations served by a mode whose layer is on (filled in once the timetable has loaded).
+const stationMarkers = []; // [marker, Set of modes]
+function refreshStations() {
+  const shown = new Set(['ubahn', 'rail', 'tram', 'bus'].filter(k => map.hasLayer(transitGroups[k])));
+  transitGroups.stations.clearLayers();
+  for (const [m, modes] of stationMarkers) if ([...modes].some(k => shown.has(k))) transitGroups.stations.addLayer(m);
+}
 
 /* ---------- 3. Legend with on/off toggles ---------- */
 const legend = L.control({ position: 'bottomright' });
@@ -156,7 +163,7 @@ legend.onAdd = () => {
     const r = L.DomUtil.create('label', '', div);
     r.innerHTML = `<input type="checkbox" ${on ? 'checked' : ''}>` + html;
     const box = r.querySelector('input');
-    box.addEventListener('change', e => e.target.checked ? layer.addTo(map) : map.removeLayer(layer));
+    box.addEventListener('change', e => { e.target.checked ? layer.addTo(map) : map.removeLayer(layer); refreshStations(); });
     return box;
   };
   for (const key in CATEGORIES) {
@@ -805,8 +812,10 @@ loadTransit().then(T => {
     const m = L.circleMarker([a.stationLat[k] / 1e7, a.stationLon[k] / 1e7],
       { radius: 4, color: '#33414f', weight: 2, fillColor: '#fff', fillOpacity: 1 });
     m.on('click', ev => { if (!routeMode) L.popup().setLatLng(ev.latlng).setContent(stationPopup(T, k, stops)).openOn(map); });
-    transitGroups.stations.addLayer(m);
+    const modes = new Set(stops.flatMap(s => T.atStop[s].map(([p]) => lineGroup(T.h.lines[a.patLine[p]]))));
+    stationMarkers.push([m, modes]);
   }
+  refreshStations();
 }).catch(err => console.warn('Transit data unavailable:', err));
 
 function stationPopup(T, k, stops) {
