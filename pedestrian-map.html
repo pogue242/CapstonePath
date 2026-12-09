@@ -17,6 +17,9 @@
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body { font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); display: flex; flex-direction: column; }
+  /* Back link to the UrbanBlogs homepage, like the NYC bike network post (posts/nyc_directed_network.html) */
+  #topbar { flex: none; height: 40px; padding: 10px 16px; font-size: 14px; border-bottom: 1px solid var(--line); }
+  #topbar a { color: var(--accent); }
   header { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); }
   #routeForm { flex: 3 1 560px; max-width: 980px; flex-wrap: wrap; }
   #routeForm input[type=text] { flex: 1 1 170px; min-width: 0; }
@@ -58,6 +61,7 @@
 </style>
 </head>
 <body>
+<div id="topbar"><b><a href="/index">&larr; Back to Blog Homepage</a></b></div>
 <header>
   <form id="routeForm">
     <input id="from" type="text" placeholder="From: address, place, or lat, lon" aria-label="Origin" autocomplete="off">
