@@ -1050,6 +1050,13 @@ function showOptions(res, when, pref, index = 0) {
   const sel = opts[Math.min(index, opts.length - 1)];
   clearRouteLine();
   const { steps, lifts } = drawOption(res, sel, when);
+  // Step-free and lift caveats. Phones fold them behind their own button (res.showAccess, closed for each new search).
+  const access = (o.stepFree ? 'Step-free: walking and U-Bahn stations per OpenStreetMap and Wiener Linien' +
+      (T.h.feed.rail ? `; S-Bahn platforms per ÖBB station data${T.h.railNoStepFree.length ? `, which lists no step-free access at ` +
+        `${T.h.railNoStepFree.map(escapeHtml).join(', ')} (avoided)` : ''}` : '') +
+      '. Whether a vehicle is low-floor isn\'t in the data. ' : '') +
+    (lifts.size ? `Assumes the lifts at ${[...lifts].map(escapeHtml).join(', ')}: Wiener Linien says every U-Bahn station has them, ` +
+      `but OpenStreetMap doesn't yet connect ${lifts.size > 1 ? 'these platforms' : 'this platform'} to a lift. Lifts can be out of service; check before you travel.` : '');
   const cards = opts.map((x, i) =>
     `<div class="choice${x === sel ? ' sel' : ''}" data-i="${i}" role="button" tabindex="0">` +
     `${(badges.get(x) || []).map(b => `<span class="badge">${b}</span>`).join(' ')}` +
@@ -1072,13 +1079,11 @@ function showOptions(res, when, pref, index = 0) {
     `<div class="muted">${when.holiday ? escapeHtml(holidayNote(when)) + ' ' : ''}Scheduled times for a typical ${DAY_LABEL[day]} (timetables of ${T.h.dayTypes[day].date}), not live. ` +
     (T.h.feed.rail ? 'S-Bahn and regional trains (ÖBB timetable) are included up to the city limits; long-distance trains aren\'t. '
                    : 'Wiener Linien only: S-Bahn and regional trains aren\'t included. ') +
-    (o.stepFree ? 'Step-free: walking and U-Bahn stations per OpenStreetMap and Wiener Linien' +
-      (T.h.feed.rail ? `; S-Bahn platforms per ÖBB station data${T.h.railNoStepFree.length ? `, which lists no step-free access at ` +
-        `${T.h.railNoStepFree.map(escapeHtml).join(', ')} (avoided)` : ''}` : '') +
-      '. Whether a vehicle is low-floor isn\'t in the data.' : '') +
-    (lifts.size ? ` Assumes the lifts at ${[...lifts].map(escapeHtml).join(', ')}: Wiener Linien says every U-Bahn station has them, ` +
-      `but OpenStreetMap doesn't yet connect ${lifts.size > 1 ? 'these platforms' : 'this platform'} to a lift. Lifts can be out of service; check before you travel.` : '') +
-    '</div>';
+    (phone.matches ? '' : access) + '</div>' +
+    (phone.matches && access
+      ? `<button type="button" class="fold access-fold" aria-expanded="${!!res.showAccess}">Accessibility notes</button>` +
+        (res.showAccess ? `<div class="muted">${access}</div>` : '')
+      : '');
   itinEl.hidden = false;
   const n = opts.length, flags = [o.stepFree && 'step-free', o.hills && 'hill-aware'].filter(Boolean).join(', ');
   statusEl.textContent = `${n} option${n > 1 ? 's' : ''}; showing ${sel === opts[0] ? PREFS[pref].label.toLowerCase() : 'your pick'}: ` +
@@ -1096,6 +1101,10 @@ function showOptions(res, when, pref, index = 0) {
   }));
   itinEl.querySelector('.opts-fold')?.addEventListener('click', () => {
     res.showAll = !res.showAll;
+    showOptions(res, when, pref, opts.indexOf(sel));
+  });
+  itinEl.querySelector('.access-fold')?.addEventListener('click', () => {
+    res.showAccess = !res.showAccess;
     showOptions(res, when, pref, opts.indexOf(sel));
   });
   itinEl.querySelector('.steps-fold')?.addEventListener('click', () => {
