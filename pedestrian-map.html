@@ -928,7 +928,12 @@ function placePanels() {
   const put = (el, pos) => pos.startsWith('bottom') ? corner(pos).prepend(el) : corner(pos).append(el);
   put(legend.getContainer(), phone.matches ? 'top-right' : 'bottom-right');
   put(itinEl, phone.matches ? 'bottom-left' : 'top-left');
+  clearAttribution();
 }
+// At the bottom left, the route panel sits just above the attribution bar, whose text wraps to a few lines on phones.
+const attrEl = map.attributionControl.getContainer();
+function clearAttribution() { itinEl.style.marginBottom = phone.matches ? attrEl.offsetHeight + 4 + 'px' : ''; }
+new ResizeObserver(clearAttribution).observe(attrEl);
 placePanels();
 phone.addEventListener('change', placePanels);
 
