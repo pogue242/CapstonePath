@@ -20,7 +20,7 @@ The header's "sections" entry maps a name to {dtype, offset, length}, offset cou
 Usage
   python tools/build_web_data.py                        # build data/web/
   python tools/build_web_data.py --urbanblogs ~/urban_blogs/UrbanBlogs
-      also copy the page, Leaflet and data/web into <UrbanBlogs>/vienna/, ready to commit and push (Netlify deploys it)
+      also copy the page, Leaflet and data/web into <UrbanBlogs>/posts/vienna/, ready to commit and push (Netlify deploys it)
 """
 import argparse
 import collections
@@ -828,7 +828,7 @@ def write(name, blob, out):
 
 
 def publish(ub):
-    dest = ub / 'vienna'
+    dest = ub / 'posts' / 'vienna'
     print('Copying the page into', dest)
     for sub in ('vendor', 'data'):
         shutil.rmtree(dest / sub, ignore_errors=True)
@@ -847,7 +847,7 @@ def main():
     ap.add_argument('--city', default=ROOT / 'data' / 'city.json', type=Path)
     ap.add_argument('--gtfs', type=Path, help='Wiener Linien GTFS zip (default: the latest from Wiener Linien, cached in data/cache/)')
     ap.add_argument('--fetch-only', action='store_true', help='only check for and download newer feeds, then stop')
-    ap.add_argument('--urbanblogs', type=Path, help='UrbanBlogs checkout to copy the finished page into (as /vienna/)')
+    ap.add_argument('--urbanblogs', type=Path, help='UrbanBlogs checkout to copy the finished page into (as /posts/vienna/)')
     a = ap.parse_args()
 
     print('Checking feeds')
