@@ -58,6 +58,36 @@
   .prefrow .pref { flex: 1; padding: 4px 6px; font-size: 12px; color: var(--fg); background: transparent; border: 1px solid var(--line); }
   .prefrow .pref.active { color: #fff; background: var(--accent); border-color: var(--accent); }
   .itin h3 { margin-top: 10px; }
+  /* Collapsed by default: the layer list (legend) and the list of route options. A ▸/▾ button opens each. */
+  button.fold { display: block; width: 100%; padding: 0; font: inherit; font-weight: 600; color: var(--fg); background: none;
+                border: 0; border-radius: 0; text-align: left; }
+  button.fold::after { content: ' \25B8'; }
+  button.fold[aria-expanded=true]::after { content: ' \25BE'; }
+  .legend:not(.open) .legend-body { display: none; }
+  .legend.open .fold { margin-bottom: 4px; }
+  .itin .fold { margin: 4px 0; font-size: 13px; }
+  #more { display: none; }
+
+  /* Phones: four short rows of route controls; the place search, "Load current view" and the routing options fold
+     behind the ⚙ button. Text boxes and menus keep 16px type, since iOS Safari zooms in on anything smaller. */
+  @media (max-width: 640px) {
+    #topbar { height: 30px; padding: 6px 12px; font-size: 13px; }
+    header { padding: 6px 8px; gap: 6px; }
+    #routeForm { display: grid; grid-template-columns: 1fr 1fr auto auto 40px; gap: 6px; flex: 1 1 100%; max-width: none;
+                 grid-template-areas: "from from from from swap" "to to to to more" "mode mode pref pref pref" "when when go pick pick"; }
+    #from { grid-area: from; } #to { grid-area: to; } #swap { grid-area: swap; } #more { grid-area: more; display: block; }
+    #mode { grid-area: mode; } #pref { grid-area: pref; } #when { grid-area: when; } #routeGo { grid-area: go; } #pick { grid-area: pick; }
+    #pref[hidden] { display: block; visibility: hidden; }
+    #routeForm > * { min-width: 0; width: 100%; }
+    input[type=text], input[type=datetime-local], select { padding: 4px 6px; font-size: 16px; height: 34px; }
+    header button { padding: 4px 8px; height: 34px; font-size: 14px; }
+    .prefrow .pref { padding: 4px 2px; font-size: 12px; white-space: nowrap; }
+    header:not(.more) #search, header:not(.more) #view, header:not(.more) .opt { display: none; }
+    #search { flex: 1 1 100%; max-width: none; }
+    #status { font-size: 12px; min-height: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+    .itin { width: calc(100vw - 70px); max-height: 42vh; padding: 6px 8px; }
+    .legend { max-height: 50vh; overflow-y: auto; padding: 6px 8px; }
+  }
 </style>
 </head>
 <body>
@@ -67,9 +97,9 @@
     <input id="from" type="text" placeholder="From: address, place, or lat, lon" aria-label="Origin" autocomplete="off">
     <button id="swap" type="button" class="secondary" title="Swap origin and destination" aria-label="Swap">⇄</button>
     <input id="to" type="text" placeholder="To: address, place, or lat, lon" aria-label="Destination" autocomplete="off">
-    <select id="mode" aria-label="Travel mode" title="Walk only, or walk plus Wiener Linien U-Bahn, tram and bus">
+    <select id="mode" aria-label="Travel mode" title="Walk only, or walk plus U-Bahn, S-Bahn, regional trains, tram and bus">
       <option value="walk">Walk</option>
-      <option value="transit">Walk + transit</option>
+      <option value="transit" selected>Walk + transit</option>
     </select>
     <select id="pref" aria-label="Preferred route" title="Which transit option to show first">
       <option value="fastest">Fastest</option>
@@ -78,7 +108,9 @@
     </select>
     <input id="when" type="datetime-local" aria-label="Leave at (Vienna time)" title="Leave at (Vienna time). Used for transit routes and station departures.">
     <button id="routeGo" type="submit">Route</button>
-    <button id="pick" type="button" class="secondary" title="Click the map to set A, then B">Pick on map</button>
+    <button id="pick" type="button" class="secondary active" title="On: click the map to set A, then B. Off: click stations and paths for their details">Pick on map</button>
+    <button id="more" type="button" class="secondary" aria-expanded="false" aria-label="More options"
+            title="More: step-free, hills, place search, load current view">⚙</button>
   </form>
   <form id="search">
     <input id="city" type="text" placeholder="Place in Vienna, e.g. Ottakring" aria-label="Place name" required>
@@ -163,8 +195,13 @@ function showPathLayers() {
 }
 legend.onAdd = () => {
   const div = L.DomUtil.create('div', 'legend');
+  // Folded by default: the layer list opens from its title.
+  const fold = L.DomUtil.create('button', 'fold', div);
+  fold.type = 'button'; fold.textContent = 'Map layers'; fold.setAttribute('aria-expanded', 'false');
+  const body = L.DomUtil.create('div', 'legend-body', div);
+  fold.addEventListener('click', () => fold.setAttribute('aria-expanded', div.classList.toggle('open')));
   const row = (html, on, layer) => {
-    const r = L.DomUtil.create('label', '', div);
+    const r = L.DomUtil.create('label', '', body);
     r.innerHTML = `<input type="checkbox" ${on ? 'checked' : ''}>` + html;
     const box = r.querySelector('input');
     box.addEventListener('change', e => { e.target.checked ? layer.addTo(map) : map.removeLayer(layer); refreshStations(); });
@@ -174,7 +211,7 @@ legend.onAdd = () => {
     const c = CATEGORIES[key];
     pathBoxes[key] = row(`<span class="swatch ${c.dash ? 'dashed' : ''}" style="border-color:${c.color}"></span>${c.label}`, c.on, groups[key]);
   }
-  L.DomUtil.create('div', 'head', div).textContent = 'Transit';
+  L.DomUtil.create('div', 'head', body).textContent = 'Transit';
   const sw = { ubahn: '#e3000f', rail: '#0067b1', tram: '#c00808', bus: '#0a295d' };
   for (const key in TRANSIT) {
     const t = TRANSIT[key];
@@ -381,7 +418,7 @@ const MAX_SNAP = 300;    // m from a point to the network
 const routeLayer = L.layerGroup().addTo(map);
 // Routes get their own pane so they stay above the path and transit layers, whenever those are switched on.
 map.createPane('routes').style.zIndex = 420; // overlayPane is 400; the city limits sit above at 450
-let routeMode = false; // "Pick on map" mode
+let routeMode = true; // "Pick on map" mode, on by default (the button starts out active to match)
 
 const haversine = (a, b) => {
   const R = 6371000, rad = Math.PI / 180;
@@ -1006,7 +1043,12 @@ function showOptions(res, when, pref, index = 0) {
   itinEl.innerHTML =
     `<div class="prefrow">${Object.entries(PREFS).map(([k, v]) =>
       `<button type="button" class="pref${k === pref ? ' active' : ''}" data-pref="${k}">${v.label}</button>`).join('')}</div>` +
-    `<div class="muted">${opts.length} option${opts.length > 1 ? 's' : ''} leaving after ${hhmm(when.t)}</div>${cards}` +
+    // The option cards fold away behind one button (res.showAll, closed for each new search); the chosen route's
+    // steps stay visible, and the preference buttons above pick which option that is.
+    (opts.length > 1
+      ? `<button type="button" class="fold" aria-expanded="${!!res.showAll}">All ${opts.length} options leaving after ${hhmm(when.t)}</button>` +
+        (res.showAll ? cards : '')
+      : `<div class="muted">The only option leaving after ${hhmm(when.t)}</div>`) +
     `<h3>${hhmm(sel.leave)}–${hhmm(sel.arrive)} · ${mins(sel.arrive - sel.leave)}</h3><ol>${steps}</ol>` +
     `<div class="muted">${when.holiday ? escapeHtml(holidayNote(when)) + ' ' : ''}Scheduled times for a typical ${DAY_LABEL[day]} (timetables of ${T.h.dayTypes[day].date}), not live. ` +
     (T.h.feed.rail ? 'S-Bahn and regional trains (ÖBB timetable) are included up to the city limits; long-distance trains aren\'t. '
@@ -1033,6 +1075,10 @@ function showOptions(res, when, pref, index = 0) {
     showOptions(res, when, el.dataset.pref, 0);
     map.fitBounds(L.featureGroup(routeLines).getBounds(), { padding: [50, 50] });
   }));
+  itinEl.querySelector('.fold')?.addEventListener('click', () => {
+    res.showAll = !res.showAll;
+    showOptions(res, when, pref, opts.indexOf(sel));
+  });
   return sel;
 }
 
@@ -1075,12 +1121,17 @@ document.getElementById('swap').addEventListener('click', () => {
   if (pts.A && pts.B) doRoute();
 });
 
-// Optional: click the map to set A, then B (a third click starts over).
+// Phones: the ⚙ button shows the place search, "Load current view" and the routing options (folded away by CSS).
+document.getElementById('more').addEventListener('click', e =>
+  e.currentTarget.setAttribute('aria-expanded', document.querySelector('header').classList.toggle('more')));
+
+// Click the map to set A, then B (a third click starts over). On by default; turn it off to inspect stations and paths.
+map.getContainer().classList.toggle('routing', routeMode);
 document.getElementById('pick').addEventListener('click', e => {
   routeMode = !routeMode;
   e.currentTarget.classList.toggle('active', routeMode);
   map.getContainer().classList.toggle('routing', routeMode);
-  statusEl.textContent = routeMode ? 'Click the map to set A, then B.' : 'Pick on map is off.';
+  statusEl.textContent = routeMode ? 'Click the map to set A, then B.' : 'Pick on map is off: click stations and paths for details.';
 });
 
 map.on('click', e => {
@@ -1114,8 +1165,8 @@ cityLimits.then(layer => { if (layer) map.fitBounds(layer.getBounds()); });
     const counts = draw(await queryByArea());   // all pedestrian ways, drawn into the (hidden) layers
     if (!(await cityLimits)) { const [s, w, n, e] = W.h.bbox; map.fitBounds([[s, w], [n, e]]); }
     const total = Object.values(counts).reduce((a, b) => a + b, 0);
-    setBusy(false, `Ready: ${total.toLocaleString()} pedestrian ways loaded. Turn layers on in the legend, ` +
-      'or enter an origin and a destination to route.');
+    setBusy(false, `Ready: ${total.toLocaleString()} pedestrian ways loaded. Click the map to set A, then B, or type an origin ` +
+      'and a destination. Turn layers on under Map layers; turn off Pick on map to click stations and paths for details.');
   } catch (err) {
     setBusy(false, err.message);
   }
