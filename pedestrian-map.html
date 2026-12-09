@@ -82,11 +82,11 @@
     #routeForm > * { min-width: 0; width: 100%; }
     input[type=text], input[type=datetime-local], select { padding: 4px 6px; font-size: 16px; height: 34px; }
     header button { padding: 4px 8px; height: 34px; font-size: 14px; }
-    .prefrow .pref { padding: 4px 2px; font-size: 12px; white-space: nowrap; }
     header:not(.more) #search, header:not(.more) #view, header:not(.more) .opt { display: none; }
     #search { flex: 1 1 100%; max-width: none; }
     #status { font-size: 12px; min-height: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
     .itin { width: calc(100vw - 70px); max-height: 42vh; padding: 6px 8px; }
+    .itin .prefrow { display: none; }  /* the top bar's preference menu does the same job */
     .legend { max-height: 50vh; overflow-y: auto; padding: 6px 8px; }
   }
 </style>
@@ -188,6 +188,8 @@ function refreshStations() {
 }
 
 /* ---------- 3. Legend with on/off toggles ---------- */
+// Phone-width screens (matches the CSS breakpoint) get a different panel layout and folded route steps.
+const phone = matchMedia('(max-width: 640px)');
 const legend = L.control({ position: 'bottomright' });
 const pathBoxes = {}; // category -> its legend checkbox
 // Every layer starts off. Asking for paths explicitly ("Show paths", "Load current view") turns the path layers on.
@@ -919,6 +921,17 @@ itin.onAdd = () => {
 itin.addTo(map);
 const itinEl = itin.getContainer();
 
+// Phones: the layer list goes top right, leaving the bottom left for the route panel. The panels' elements are moved
+// between Leaflet's corners rather than re-added, so the legend's checkboxes and fold state survive a resize.
+function placePanels() {
+  const corner = pos => map.getContainer().querySelector('.leaflet-' + pos.replace('-', '.leaflet-'));
+  const put = (el, pos) => pos.startsWith('bottom') ? corner(pos).prepend(el) : corner(pos).append(el);
+  put(legend.getContainer(), phone.matches ? 'top-right' : 'bottom-right');
+  put(itinEl, phone.matches ? 'bottom-left' : 'top-left');
+}
+placePanels();
+phone.addEventListener('change', placePanels);
+
 function clearRouteLine() {
   for (const l of routeLines) routeLayer.removeLayer(l);
   routeLines = [];
@@ -1026,7 +1039,6 @@ function optionChips(T, opt, day) {
 }
 
 // Phones fold the chosen route's steps behind its heading too (res.showSteps, closed for each new search).
-const phone = matchMedia('(max-width: 640px)');
 
 // The options panel: one card per option (best first, by the chosen preference), the chosen option's steps below.
 function showOptions(res, when, pref, index = 0) {
