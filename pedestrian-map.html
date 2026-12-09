@@ -66,6 +66,7 @@
   .legend:not(.open) .legend-body { display: none; }
   .legend.open .fold { margin-bottom: 4px; }
   .itin .fold { margin: 4px 0; font-size: 13px; }
+  .itin h3 .fold { margin: 0; font-size: inherit; }
   #more { display: none; }
 
   /* Phones: four short rows of route controls; the place search, "Load current view" and the routing options fold
@@ -1024,6 +1025,9 @@ function optionChips(T, opt, day) {
     .map(l => lineChip(T.h.lines[T.a.patLine[T.a[`trip_${day}_pat`][l.trip]]])).join(' <span class="muted">›</span> ');
 }
 
+// Phones fold the chosen route's steps behind its heading too (res.showSteps, closed for each new search).
+const phone = matchMedia('(max-width: 640px)');
+
 // The options panel: one card per option (best first, by the chosen preference), the chosen option's steps below.
 function showOptions(res, when, pref, index = 0) {
   const { T, o } = res, day = when.day;
@@ -1046,10 +1050,13 @@ function showOptions(res, when, pref, index = 0) {
     // The option cards fold away behind one button (res.showAll, closed for each new search); the chosen route's
     // steps stay visible, and the preference buttons above pick which option that is.
     (opts.length > 1
-      ? `<button type="button" class="fold" aria-expanded="${!!res.showAll}">All ${opts.length} options leaving after ${hhmm(when.t)}</button>` +
+      ? `<button type="button" class="fold opts-fold" aria-expanded="${!!res.showAll}">All ${opts.length} options leaving after ${hhmm(when.t)}</button>` +
         (res.showAll ? cards : '')
       : `<div class="muted">The only option leaving after ${hhmm(when.t)}</div>`) +
-    `<h3>${hhmm(sel.leave)}–${hhmm(sel.arrive)} · ${mins(sel.arrive - sel.leave)}</h3><ol>${steps}</ol>` +
+    (phone.matches
+      ? `<h3><button type="button" class="fold steps-fold" aria-expanded="${!!res.showSteps}">${hhmm(sel.leave)}–${hhmm(sel.arrive)} · ` +
+        `${mins(sel.arrive - sel.leave)}</button></h3>` + (res.showSteps ? `<ol>${steps}</ol>` : '')
+      : `<h3>${hhmm(sel.leave)}–${hhmm(sel.arrive)} · ${mins(sel.arrive - sel.leave)}</h3><ol>${steps}</ol>`) +
     `<div class="muted">${when.holiday ? escapeHtml(holidayNote(when)) + ' ' : ''}Scheduled times for a typical ${DAY_LABEL[day]} (timetables of ${T.h.dayTypes[day].date}), not live. ` +
     (T.h.feed.rail ? 'S-Bahn and regional trains (ÖBB timetable) are included up to the city limits; long-distance trains aren\'t. '
                    : 'Wiener Linien only: S-Bahn and regional trains aren\'t included. ') +
@@ -1075,8 +1082,12 @@ function showOptions(res, when, pref, index = 0) {
     showOptions(res, when, el.dataset.pref, 0);
     map.fitBounds(L.featureGroup(routeLines).getBounds(), { padding: [50, 50] });
   }));
-  itinEl.querySelector('.fold')?.addEventListener('click', () => {
+  itinEl.querySelector('.opts-fold')?.addEventListener('click', () => {
     res.showAll = !res.showAll;
+    showOptions(res, when, pref, opts.indexOf(sel));
+  });
+  itinEl.querySelector('.steps-fold')?.addEventListener('click', () => {
+    res.showSteps = !res.showSteps;
     showOptions(res, when, pref, opts.indexOf(sel));
   });
   return sel;
