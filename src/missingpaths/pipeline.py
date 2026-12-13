@@ -194,3 +194,117 @@ def m3_match(city: str, write_review: bool = True) -> dict:
 
 def graph_path(city: str, variant: str):
     return config.interim_dir(city) / f"walk_graph_{variant}.gpkg"
+
+
+def m4_graph(city: str) -> dict:
+    from missingpaths.graph import walknet
+    lk = config.locked()["match"]
+    ways = walkable_osm(city)
+    out = {}
+    g0 = walknet.build_graph(ways)
+    walknet.save_graph(g0, graph_path(city, "original"))
+    out["original"] = walknet.component_report(g0)
+    plan_path = config.interim_dir(city) / "deletion_plan.csv"
+    if plan_path.exists():
+        plan = pd.read_csv(plan_path)
+        feats = labels_build.read_features(city)
+        thinned = match_mod.apply_deletion(ways, plan, feats, lk["tol_m"])
+        g1 = walknet.build_graph(thinned)
+        walknet.save_graph(g1, graph_path(city, "deleted"))
+        out["deleted"] = walknet.component_report(g1)
+        out["deleted"]["km_removed"] = round(out["original"]["km"] - out["deleted"]["km"], 1)
+    (tables_dir() / f"{city}_graph_report.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    runlog.log_run("M4_graph", "largest_component_node_share",
+                   out["original"]["largest_component_node_share"], area=city, note=json.dumps(out))
+    return out
+
+
+def candidates_path(city: str):
+    return config.interim_dir(city) / "candidates.gpkg"
+
+
+def m5_candidates(city: str, variant: str = "deleted", gen_params=None) -> dict:
+    from missingpaths.graph import candidates as cand_mod
+    from missingpaths.graph import walknet
+    g = walknet.load_graph(graph_path(city, variant))
+    p = gen_params or cand_mod.GenParams.from_config(config.params())
+    cands = cand_mod.generate(g, p)
+    stats = pd.DataFrame(cands.attrs.get("generator_stats", []))
+    stats.to_csv(tables_dir() / f"{city}_generator_stats.csv", index=False)
+    cands.attrs = {}
+    tmp = candidates_path(city).with_suffix(".tmp.gpkg")
+    cands.to_file(tmp, layer="candidates", driver="GPKG")
+    tmp.replace(candidates_path(city))
+    return {"candidates": int(len(cands)), "generator_stats": stats.to_dict(orient="records")}
+
+
+def features_with_status(city: str) -> gpd.GeoDataFrame:
+    feats = labels_build.read_features(city)
+    m = pd.read_csv(tables_dir() / f"{city}_match_features.csv")[["feature_id", "status", "coverage"]]
+    feats = feats.merge(m, on="feature_id", how="left")
+    feats["target"] = feats["cls"].isin(labels_build.TARGET_CLASSES) & ~feats["is_station"]
+    feats["origin"] = np.where(feats["status"] == "gip_only", "natural", "synthetic")
+    return feats
+
+
+def training_districts(city: str = "vienna") -> list[str]:
+    d = gpd.read_file(config.interim_dir(city) / "districts.gpkg")
+    chk = json.loads((tables_dir() / "test_district_check.json").read_text(encoding="utf-8"))
+    test = set(chk["final_test_districts"])
+    return sorted(set(d["district"]) - test)
+
+
+def m5_recall(city: str, iteration: int, note: str = "") -> dict:
+    from missingpaths.labels import candidates_label as CL
+    lab = config.locked()["label"]
+    pos_min = config.locked()["match"]["matched_min_coverage"]
+    cp = config.params()["candidates"]
+    cands = gpd.read_file(candidates_path(city), layer="candidates")
+    feats = features_with_status(city)
+    train = training_districts(city)
+    tf = feats[feats["target"] & feats["district"].isin(train)].reset_index(drop=True)
+    near = np.unique(cands.sindex.query(tf.geometry.buffer(lab["position_tol_m"]), predicate="intersects")[1])
+    sub = cands.iloc[near].reset_index(drop=True)
+    hits = CL.feature_hits(sub, tf, lab["position_tol_m"], lab["angle_deg"])
+    tabs = {
+        "cls": CL.recall_table(tf, hits, pos_min, cp["max_euclid_m"], ("cls",)),
+        "stratum": CL.recall_table(tf, hits, pos_min, cp["max_euclid_m"], ("stratum",)),
+        "cls_origin": CL.recall_table(tf, hits, pos_min, cp["max_euclid_m"], ("cls", "origin")),
+        "district_cls": CL.recall_table(tf, hits, pos_min, cp["max_euclid_m"], ("district", "cls")),
+    }
+    gen_rows = []
+    for gname in ("A", "B", "C"):
+        ids = np.flatnonzero(sub[f"gen_{gname}"].to_numpy())
+        r = CL.recall_table(tf, hits[hits["cand"].isin(ids)], pos_min, cp["max_euclid_m"], ("cls",))
+        gen_rows.append(r.assign(generator=gname))
+    tabs["generator_cls"] = pd.concat(gen_rows, ignore_index=True)
+    d = gpd.read_file(config.interim_dir(city) / "districts.gpkg")
+    dt = d[d["district"].isin(train)]
+    mid = gpd.GeoDataFrame(geometry=cands.geometry.interpolate(0.5, normalized=True), crs=cands.crs)
+    in_train = gpd.sjoin(mid, dt[["geometry"]], predicate="within").index.unique()
+    from missingpaths.graph import walknet
+    g = walknet.load_graph(graph_path(city, "deleted"))
+    emid = gpd.GeoDataFrame(geometry=g.edges.geometry.interpolate(0.5, normalized=True), crs=cands.crs)
+    e_in = gpd.sjoin(emid, dt[["geometry"]], predicate="within").index.unique()
+    km_net = float(g.edges.loc[e_in, "length"].sum()) / 1000
+    km2 = float(dt.area.sum()) / 1e6
+    density = {"candidates_train": int(len(in_train)), "area_km2": round(km2, 1),
+               "walk_network_km": round(km_net, 1),
+               "cands_per_km2": round(len(in_train) / km2, 1),
+               "cands_per_km_network": round(len(in_train) / km_net, 2)}
+    suffix = f"iter{iteration}"
+    for k, t in tabs.items():
+        t.to_csv(tables_dir() / f"{city}_recall_{k}_{suffix}.csv", index=False)
+    rc = tabs["cls"].set_index("cls")["recall"].to_dict()
+    lo = min(rc.values())
+    gate = "STOP" if lo < cp["recall_stop_below"] else ("OK" if lo >= cp["recall_target_per_class"] else "RECALL-CAPPED")
+    res = {"iteration": iteration, "recall_by_class": rc, "gate": gate, "density": density,
+           "recall_le_150_by_class": tabs["cls"].set_index("cls")["recall_le_max"].to_dict(),
+           "share_longer_than_max": tabs["cls"].set_index("cls")["share_longer_than_max"].to_dict()}
+    (tables_dir() / f"{city}_recall_summary_{suffix}.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+    for cls, v in rc.items():
+        runlog.log_run("M5_recall", f"recall_{cls}", v, area=city, split="train",
+                       note=f"iteration {iteration}; gate {gate}; {note}")
+    runlog.log_run("M5_recall", "cands_per_km2", density["cands_per_km2"], area=city, split="train",
+                   note=f"iteration {iteration}")
+    return res
