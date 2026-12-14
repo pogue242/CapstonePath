@@ -5,11 +5,14 @@ Inputs
   data/city.json            OSM ways from Overpass (`out geom`), the same file the page used to load directly
   Terrarium elevation tiles  fetched once from AWS Open Data and kept in data/cache/dem/
   Wiener Linien GTFS         fetched once and kept in data/cache/gtfs_wienerlinien.zip (or pass --gtfs)
+  New paths                  official (GIP) paths missing from OSM and the ones our models found, read from the `model`
+                             branch on GitHub (data_for_app_from_model/), which is fetched on every run
 
 Outputs (data/web/)
   bin/walk.<hash>.bin.gz  walkable network: nodes, ways, display categories and tags, per-node elevation
   bin/boundary.<hash>.geojson  Vienna's city limits (OSM relation 109166, via Nominatim), drawn on the map at all times
   bin/transit.<hash>.bin.gz  stops, lines, trip patterns, a typical weekday / Saturday / Sunday timetable, transfers, shapes
+  bin/newpaths.<hash>.bin.gz  the new paths and how they join the walk network (see build_new_paths)
   manifest.json           which files are current; the page fetches it first, then the hashed files (cached for good,
                           which is why they sit in their own folder: the host can mark bin/ immutable without the manifest)
 
@@ -19,6 +22,7 @@ The header's "sections" entry maps a name to {dtype, offset, length}, offset cou
 
 Usage
   python tools/build_web_data.py                        # build data/web/
+  python tools/build_web_data.py --new-paths-only       # only refresh the new paths; keeps the walk and transit files
   python tools/build_web_data.py --urbanblogs ~/urban_blogs/UrbanBlogs
       also copy the page, Leaflet and data/web into <UrbanBlogs>/posts/vienna/, ready to commit and push (Netlify deploys it)
 """
@@ -34,6 +38,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -41,6 +46,7 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
+import shapely
 from PIL import Image
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
@@ -79,6 +85,18 @@ NOT_WALKABLE = {'motorway', 'motorway_link', 'trunk', 'trunk_link', 'bridleway',
 CATS = ['', 'footway', 'pedestrian', 'path', 'steps', 'crossing', 'sidewalk']  # 0 = not drawn in the overview
 TAG_KEYS = ['name', 'highway', 'surface', 'width', 'incline', 'lit', 'wheelchair']
 F_STEPFREE_BLOCKED, F_BRIDGE_TUNNEL = 1, 2
+F_OFFICIAL, F_MODEL = 4, 8   # new paths: usable only when the page's toggle for that source is on
+F_NEW = F_OFFICIAL | F_MODEL
+
+# New paths, from the `model` branch. The official ones come from GIP, Austria's official transport network.
+NEW_REMOTE, NEW_BRANCH, NEW_DIR = 'origin', 'model', 'data_for_app_from_model'
+GIP_SOURCE = 'GIP Österreich (gip.gv.at), OGD release 26.04, CC BY 4.0'
+MODELS = (3, 2, 1)           # newest first: a gap several models found is drawn as the newest one found it
+MATCH_M, MATCH_DEG = 8, 35   # a path follows another if within 8 m and 35 degrees of it (the model branch's matching rule)
+COVERED = 0.8                # ...along at least this share of its length
+JOIN_GIP_M = 15              # joins to OSM where GIP says the path meets one OSM already has
+JOIN_END_M = 3               # any other end of an official path is a dead end, unless it all but touches an OSM way
+JOIN_MODEL_M = 8             # ends of the model's routes
 
 MAX_TRANSFER_M = 400   # footpaths between stops are precomputed up to this walking distance
 MAX_SNAP_M = 300       # a stop further than this from the walk network can't be reached on foot
@@ -133,6 +151,15 @@ def pack(header, arrays):
     hj = json.dumps({**header, 'sections': sections}, separators=(',', ':'), ensure_ascii=False).encode()
     head = b'CPW1' + len(hj).to_bytes(4, 'little') + hj
     return head + b'\0' * (-len(head) % 8) + b''.join(chunks)
+
+
+def unpack(blob):
+    """The reverse of pack(): (header, arrays)."""
+    assert blob[:4] == b'CPW1'
+    n = int.from_bytes(blob[4:8], 'little')
+    header, base = json.loads(blob[8:8 + n]), -(-(8 + n) // 8) * 8
+    return header, {k: np.frombuffer(blob, '<' + v['dtype'], v['length'], base + v['offset'])
+                    for k, v in header.pop('sections').items()}
 
 
 def fetch(url, dest, headers=None):
@@ -307,17 +334,24 @@ def build_walk(city_path):
     return header, arrays, walk
 
 
-def walk_matrix(walk, step_free):
-    """Undirected walking graph in metres, as a scipy CSR matrix."""
+def walk_matrix(walk, step_free, new=0):
+    """Undirected walking graph in metres, as a scipy CSR matrix. `new`: which new paths to include (F_OFFICIAL | F_MODEL)."""
     off, wn = walk['off'], walk['wnodes']
     keep = np.ones(len(wn), bool)
     keep[off[:-1]] = False                      # an edge ends at every way-node except a way's first
     wi = np.repeat(np.arange(len(off) - 1), np.diff(off))
-    if step_free: keep &= (walk['flags'][wi] & F_STEPFREE_BLOCKED) == 0
+    fl = walk['flags'][wi]
+    if step_free: keep &= (fl & F_STEPFREE_BLOCKED) == 0
+    keep &= ((fl & F_NEW) == 0) | ((fl & new) != 0)
     b = wn[keep]; a = wn[np.nonzero(keep)[0] - 1]
     d = haversine(walk['lat'][a], walk['lon'][a], walk['lat'][b], walk['lon'][b])
     d = np.maximum(d, 0.01)                     # scipy treats explicit zeros as missing edges
     n = len(walk['lat'])
+    # Two ways can share an edge; keep the shorter, since tocsr() would add their lengths up.
+    order = np.lexsort((d, np.maximum(a, b), np.minimum(a, b)))
+    a, b, d = np.minimum(a, b)[order], np.maximum(a, b)[order], d[order]
+    first = np.r_[True, (a[1:] != a[:-1]) | (b[1:] != b[:-1])] & (a != b)
+    a, b, d = a[first], b[first], d[first]
     return coo_matrix((np.concatenate([d, d]), (np.concatenate([a, b]), np.concatenate([b, a]))), shape=(n, n)).tocsr()
 
 
@@ -569,6 +603,23 @@ def load_rail(path, prefer, boundary, info):
     }
 
 
+def footpaths(G, node_of, extra_m=None):
+    """Walks of up to MAX_TRANSFER_M between stops: {(stop, stop): metres}. extra_m is added at each stop."""
+    nodes = np.unique(node_of[node_of >= 0])
+    at_node = collections.defaultdict(list)
+    for i, n in enumerate(node_of):
+        if n >= 0: at_node[n].append(i)
+    out = {}
+    for b in range(0, len(nodes), 32):
+        D = dijkstra(G, directed=False, indices=nodes[b:b + 32], limit=MAX_TRANSFER_M)
+        sub = D[:, nodes]
+        for r, c in zip(*np.nonzero(np.isfinite(sub))):
+            for i in at_node[nodes[b + r]]:
+                for j in at_node[nodes[c]]:
+                    if i != j: out[(i, j)] = sub[r, c] + (extra_m[i] + extra_m[j] if extra_m is not None else 0)
+    return out
+
+
 def build_transit(gtfs_path, walk, rail_path=None, rail_info=None, boundary=None):
     import pandas as pd
     print('Transit from', gtfs_path)
@@ -669,20 +720,6 @@ def build_transit(gtfs_path, walk, rail_path=None, rail_info=None, boundary=None
     write_gaps(gaps, used, slat, slon, stn_names, stop_station, S, stop_node, stop_node_sf, stop_lines, walk, lab_sf, main_sf)
 
     # ---- footpaths between stops, on the real walk network, with and without stairs ----
-    def footpaths(G, node_of, extra_m=None):
-        nodes = np.unique(node_of[node_of >= 0])
-        at_node = collections.defaultdict(list)
-        for i, n in enumerate(node_of):
-            if n >= 0: at_node[n].append(i)
-        out = {}
-        for b in range(0, len(nodes), 32):
-            D = dijkstra(G, directed=False, indices=nodes[b:b + 32], limit=MAX_TRANSFER_M)
-            sub = D[:, nodes]
-            for r, c in zip(*np.nonzero(np.isfinite(sub))):
-                for i in at_node[nodes[b + r]]:
-                    for j in at_node[nodes[c]]:
-                        if i != j: out[(i, j)] = sub[r, c] + (extra_m[i] + extra_m[j] if extra_m is not None else 0)
-        return out
     fp = footpaths(A, stop_node)
     # Assumed lift links count as walking distance in the step-free transfers (the page divides by walking speed).
     fp_sf = footpaths(G_sf, stop_node_sf, stop_lift_s.astype(float) * WALK_SPEED)
@@ -806,6 +843,218 @@ def build_transit(gtfs_path, walk, rail_path=None, rail_info=None, boundary=None
     return header, arrays
 
 
+# ============================== new paths ==============================
+# Paths OSM lacks, laid over the OSM network instead of merged into it: the walk file stays exactly as it was, so with
+# the page's toggles off, routes are the same as without this file.
+
+def model_branch(name):
+    """One GeoJSON file's features, from the model branch as last fetched."""
+    r = subprocess.run(['git', 'show', f'{NEW_REMOTE}/{NEW_BRANCH}:{NEW_DIR}/{name}'], cwd=ROOT, capture_output=True)
+    if r.returncode: raise FileNotFoundError(r.stderr.decode().strip())
+    return json.loads(r.stdout)['features']
+
+
+class Lines:
+    """Lines in metres with a spatial index, to ask how much of another line follows them."""
+    def __init__(self, geoms): self.g = np.array(geoms, object); self.tree = shapely.STRtree(self.g)
+
+    @staticmethod
+    def _bearing(g, at, length):
+        p = shapely.get_coordinates(shapely.line_interpolate_point(g, np.maximum(at - 1, 0)))
+        q = shapely.get_coordinates(shapely.line_interpolate_point(g, np.minimum(at + 1, length)))
+        return np.degrees(np.arctan2(q[:, 1] - p[:, 1], q[:, 0] - p[:, 0]))
+
+    def followed(self, line):
+        """Which points along `line` (every 2 m or so) are within MATCH_M of one of these lines and head the same way."""
+        at = np.linspace(0, line.length, max(3, int(line.length / 2)))
+        pts = shapely.line_interpolate_point(line, at)
+        i, j = self.tree.query(pts, predicate='dwithin', distance=MATCH_M)
+        turn = (self._bearing(np.full(len(i), line, object), at[i], line.length)
+                - self._bearing(self.g[j], shapely.line_locate_point(self.g[j], pts[i]), shapely.length(self.g[j])))
+        out = np.zeros(len(at), bool)
+        out[i[np.abs((turn + 90) % 180 - 90) <= MATCH_DEG]] = True
+        return out
+
+
+def restricted(t):
+    """OSM has the way but closes it to the public: the page doesn't route on these."""
+    return bool(t.get('highway')) and t['highway'] not in NOT_WALKABLE and (t.get('foot') == 'no' or t.get('access') == 'private')
+
+
+def build_new_paths(city_path, wa, ta):
+    """Official paths missing from OSM, and the ones our models found, as extra ways on top of the walk network `wa`.
+
+    Node numbers carry on from the walk file's. Each new path joins OSM's ways where GIP says it meets one (or, for the
+    models' routes, at its ends); a joint in the middle of an OSM edge comes with a copy of that edge running through it.
+    """
+    print(f'New paths from {NEW_REMOTE}/{NEW_BRANCH}')
+    r = subprocess.run(['git', 'fetch', '--quiet', NEW_REMOTE, NEW_BRANCH], cwd=ROOT, capture_output=True)
+    if r.returncode: print('  could not check GitHub for a newer version; using the last one fetched')
+    try:
+        gip, gaps = (model_branch(f'{n}.geojson') for n in ('gip_walk_network_vienna_labelled', 'missing_paths_vienna_labelled'))
+        picks = {m: [f for f in model_branch(f'model{m}_drawn_routes.geojson') if f['properties']['hit']] for m in MODELS}
+    except FileNotFoundError as e:
+        print('  skipped:', e)
+        return None
+    commit = subprocess.run(['git', 'rev-parse', f'{NEW_REMOTE}/{NEW_BRANCH}'], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+
+    # ---- the OSM network, in metres ----
+    scale = np.array([111320 * math.cos(math.radians(48.2)), 111320])
+    metres = lambda c: np.asarray(c, float)[..., :2] * scale
+    lat, lon = wa['nodeLat'] / 1e7, wa['nodeLon'] / 1e7
+    off, wn = wa['wayOff'].astype(np.int64), wa['wayNodes'].astype(np.int64)
+    way_of = np.repeat(np.arange(len(off) - 1), np.diff(off))
+    xy = metres(np.c_[lon, lat])
+    osm = Lines(shapely.linestrings(xy[wn], indices=way_of))
+    seg = np.nonzero((way_of[1:] == way_of[:-1]) & (wn[1:] != wn[:-1]))[0]     # way-node k to k + 1
+    edges = shapely.linestrings(np.stack([xy[wn[seg]], xy[wn[seg + 1]]], 1))
+    edge_tree = shapely.STRtree(edges)
+    closed = Lines([shapely.LineString(metres([(p['lon'], p['lat']) for p in w['geometry']]))
+                    for w in json.load(open(city_path))['elements']
+                    if w.get('type') == 'way' and restricted(w.get('tags', {})) and len(w.get('geometry') or []) > 1])
+
+    # ---- which paths to take ----
+    share = lambda parts, lines: np.concatenate([lines.followed(p) for p in parts]).mean()
+    ll7 = lambda c: (round(c[0] * 1e7), round(c[1] * 1e7))
+    paths, official, left_out = [], {}, collections.Counter()
+    for f in gaps:
+        p, parts = f['properties'], f['geometry']['coordinates']
+        g = [shapely.LineString(metres(c)) for c in parts]
+        if share(g, osm) >= COVERED: left_out['official, now in OSM'] += 1; continue
+        if share(g, closed) >= COVERED: left_out['official, private in OSM'] += 1; continue
+        official[p['gap_id']] = (p, shapely.union_all(g))
+        paths.append(({'src': F_OFFICIAL, 'gap': p['gap_id'], 'type': p['path_type'], 'len': round(sum(x.length for x in g)),
+                       'ranks': {m: p[f'model{m}Rank'] for m in MODELS if p[f'model{m}Rank']}}, p['highway'] == 'steps', parts))
+    found = {}
+    for m in MODELS:
+        for f in picks[m]:
+            gap = f['properties']['official_path_id']
+            if gap not in found: found[gap] = (m, [])
+            if found[gap][0] == m: found[gap][1].append(f)
+    for gap, (m, fs) in found.items():
+        if gap not in official: left_out['model, its official path is left out'] += len(fs); continue
+        p, g = official[gap]
+        kept = None
+        for f in sorted(fs, key=lambda f: f['properties']['rank']):
+            line = shapely.LineString(metres(f['geometry']['coordinates']))
+            on_osm = osm.followed(line)
+            pts = shapely.line_interpolate_point(line, np.linspace(0, line.length, len(on_osm)))
+            near_osm = np.zeros(len(pts), bool)
+            near_osm[osm.tree.query(pts, predicate='dwithin', distance=MATCH_M)[0]] = True
+            if on_osm.mean() >= COVERED: left_out['model, follows an OSM way'] += 1; continue
+            # A pick counts as verified for matching an official path, but the route drawn for it can run on past that
+            # path. Take it only if the rest follows ways OSM has.
+            if (near_osm | (shapely.distance(pts, g) <= MATCH_M)).mean() < COVERED: left_out['model, mostly unverified ground'] += 1; continue
+            if kept is not None and shapely.intersection(line, kept).length >= COVERED * line.length:
+                left_out['model, repeats a better-ranked pick'] += 1; continue
+            kept = line.buffer(3) if kept is None else kept.union(line.buffer(3))
+            paths.append(({'src': F_MODEL, 'gap': gap, 'type': p['path_type'], 'len': round(line.length), 'model': m,
+                           'rank': f['properties']['rank']}, p['highway'] == 'steps', [f['geometry']['coordinates']]))
+
+    # ---- nodes, and the joints between them and the OSM network ----
+    meets_osm = {ll7(c) for f in gip if f['properties']['osmStatus'] == 'inOsm'
+                 for c in (f['geometry']['coordinates'][0], f['geometry']['coordinates'][-1])}
+    N = len(lat)
+    n_lon, n_lat, node = [], [], {}                     # new nodes; (source, position) -> node number
+    def new_node(x7, y7): n_lon.append(x7); n_lat.append(y7); return N + len(n_lon) - 1
+    ways = []                                           # (node numbers, flags, index into `paths` or -1, elevations or None)
+    on_edge = collections.defaultdict(dict)             # edge -> {position along it: node number}
+    joint = {}
+    def join(n, limit):
+        """The node (OSM's own, or a new one on the nearest OSM edge) that new node n joins, or None."""
+        if joint.get(n) is None:
+            here = shapely.Point(metres((n_lon[n - N] / 1e7, n_lat[n - N] / 1e7)))
+            hit = edge_tree.query_nearest(here, max_distance=limit, all_matches=False)
+            if not len(hit): return None
+            e = int(hit[0]); L = edges[e].length
+            at = edges[e].project(here)
+            if at < 0.5: joint[n] = int(wn[seg[e]])
+            elif at > L - 0.5: joint[n] = int(wn[seg[e] + 1])
+            else:
+                at = round(at, 1)
+                if at not in on_edge[e]:
+                    q = shapely.get_coordinates(edges[e].interpolate(at))[0] / scale
+                    on_edge[e][at] = new_node(*ll7(q))
+                joint[n] = on_edge[e][at]
+        return joint[n]
+
+    joined = collections.Counter()
+    for pi, (info, steps, parts) in enumerate(paths):
+        src, fl, ends = info['src'], info['src'] | (F_STEPFREE_BLOCKED if steps else 0), set()
+        for c in parts:
+            ids = []
+            for x in map(ll7, c):
+                if (src, x) not in node: node[(src, x)] = new_node(*x)
+                if not ids or ids[-1] != node[(src, x)]: ids.append(node[(src, x)])
+            spurs = []
+            for k, n in enumerate(ids):
+                end = k in (0, len(ids) - 1)
+                at_gip = src == F_OFFICIAL and (n_lon[n - N], n_lat[n - N]) in meets_osm
+                if not end and not at_gip: continue
+                j = join(n, JOIN_MODEL_M if src == F_MODEL else JOIN_GIP_M if at_gip else JOIN_END_M)
+                if j is not None: spurs.append((k, n, j)); ends.add(j)
+            first = [j for k, _, j in spurs if k == 0]; last = [j for k, _, j in spurs if k == len(ids) - 1 and k]
+            ways.append((first + ids + last, fl, pi, None))
+            ways += [([n, j], fl, pi, None) for k, n, j in spurs if 0 < k < len(ids) - 1]
+        info['joins'] = len(ends)
+        joined[src, min(len(ends), 2)] += 1
+    # A copy of each OSM edge that gained joints, running through them in order.
+    base_ele = wa['wayEle']
+    for e, at in on_edge.items():
+        k, L = seg[e], edges[e].length
+        pos = sorted(at)
+        z0, z1 = int(base_ele[k]), int(base_ele[k + 1])
+        z = [-32768 if -32768 in (z0, z1) else round(z0 + (z1 - z0) * t / L) for t in [0, *pos, L]]
+        ways.append(([int(wn[k]), *(at[t] for t in pos), int(wn[k + 1])], int(wa['wayFlags'][way_of[k]]) | F_NEW, -1, z))
+
+    # ---- elevation: from the terrain, except joints, which lie on an OSM way (perhaps a bridge) ----
+    ele = dem_elevations(np.array(n_lat) / 1e7, np.array(n_lon) / 1e7) * 10
+    node_ele = np.where(np.isnan(ele), -32768, np.round(ele)).astype(int)
+    touch = {}
+    for ids, _, pi, z in ways:
+        if z: touch.update((n, zz) for n, zz in zip(ids, z) if n >= N)
+    first_at = {}
+    used = np.unique([n for ids, *_ in ways for n in ids if n < N])
+    for k in np.nonzero(np.isin(wn, used))[0]: first_at.setdefault(int(wn[k]), int(base_ele[k]))
+    z_of = lambda n: first_at[n] if n < N else touch.get(n, node_ele[n - N])
+
+    arrays = {
+        'nodeLat': np.array(n_lat, np.int32), 'nodeLon': np.array(n_lon, np.int32),
+        'wayOff': np.cumsum([0] + [len(w[0]) for w in ways]).astype(np.uint32),
+        'wayNodes': np.array([n for w in ways for n in w[0]], np.uint32),
+        'wayEle': np.array([z for ids, _, _, zz in ways for z in (zz or map(z_of, ids))], np.int16),
+        'wayFlags': np.array([w[1] for w in ways], np.uint8),
+        'wayPath': np.array([w[2] for w in ways], np.int32),
+    }
+
+    # ---- transfers between stops that the new paths shorten, for each choice of toggles ----
+    both = {'lat': np.r_[lat, arrays['nodeLat'] / 1e7], 'lon': np.r_[lon, arrays['nodeLon'] / 1e7],
+            'off': np.r_[off, off[-1] + arrays['wayOff'][1:].astype(np.int64)], 'wnodes': np.r_[wn, arrays['wayNodes'].astype(np.int64)],
+            'flags': np.r_[wa['wayFlags'], arrays['wayFlags']]}
+    better, cols = collections.defaultdict(dict), []
+    for sf, stops, extra in ((False, ta['stopNode'], None), (True, ta['stopNodeStepFree'], ta['stopLiftSecs'] * WALK_SPEED)):
+        base = footpaths(walk_matrix(both, sf), stops, extra)
+        for new in (F_OFFICIAL, F_MODEL, F_NEW):
+            cols.append(col := f'fpDist{"StepFree" if sf else ""}_{new}')
+            for pair, d in footpaths(walk_matrix(both, sf, new), stops, extra).items():
+                if round(d) < round(base.get(pair, 65535)): better[pair][col] = min(65534, round(d))
+    pairs = sorted(better)
+    arrays['fpFrom'] = np.array([i for i, _ in pairs], np.uint16); arrays['fpTo'] = np.array([j for _, j in pairs], np.uint16)
+    for col in cols: arrays[col] = np.array([better[p].get(col, 65535) for p in pairs], np.uint16)
+
+    infos = [p[0] for p in paths]
+    stat = {k: {'n': sum(p['src'] == s for p in infos), 'km': round(sum(p['len'] for p in infos if p['src'] == s) / 1000, 1)}
+            for k, s in (('official', F_OFFICIAL), ('model', F_MODEL))}
+    for k, s in (('official', F_OFFICIAL), ('model', F_MODEL)):
+        print(f'  {k}: {stat[k]["n"]:,} paths, {stat[k]["km"]} km; {joined[s, 2]:,} join OSM at two or more places, '
+              f'{joined[s, 1]} at one, {joined[s, 0]} at none')
+    print('  left out:', dict(left_out))
+    print(f'  {len(ways):,} ways, {len(n_lat):,} nodes; {len(pairs):,} transfers between stops get shorter')
+    header = {'kind': 'newpaths', 'format': 1, 'paths': infos, 'walkNodes': N, 'counts': stat,
+              'source': {'branch': NEW_BRANCH, 'commit': commit, 'official': GIP_SOURCE, 'leftOut': dict(left_out), **stat}}
+    return header, arrays
+
+
 # ============================== output ==============================
 
 def build_boundary():
@@ -848,7 +1097,23 @@ def main():
     ap.add_argument('--gtfs', type=Path, help='Wiener Linien GTFS zip (default: the latest from Wiener Linien, cached in data/cache/)')
     ap.add_argument('--fetch-only', action='store_true', help='only check for and download newer feeds, then stop')
     ap.add_argument('--urbanblogs', type=Path, help='UrbanBlogs checkout to copy the finished page into (as /posts/vienna/)')
+    ap.add_argument('--new-paths-only', action='store_true',
+                    help='rebuild only the new paths, on top of the walk and transit files already in data/web/')
     a = ap.parse_args()
+
+    if a.new_paths_only:
+        manifest = json.loads((OUT / 'manifest.json').read_text())
+        files = manifest['files']
+        (_, wa), (th, ta) = (unpack(gzip.decompress((OUT / files[k]).read_bytes())) for k in ('walk', 'transit'))
+        built = build_new_paths(a.city, wa, ta)
+        if built is None: sys.exit('The new paths could not be read, so nothing was changed.')
+        old = files.get('newpaths')
+        files['newpaths'] = write('newpaths', pack(*built), OUT)
+        if old and old != files['newpaths']: (OUT / old).unlink(missing_ok=True)
+        manifest['newPaths'] = built[0]['source']
+        (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=1))
+        if a.urbanblogs: publish(a.urbanblogs.expanduser())
+        return
 
     print('Checking feeds')
     gtfs = a.gtfs or fetch_latest(GTFS_URL, CACHE / 'gtfs_wienerlinien.zip')
@@ -859,15 +1124,18 @@ def main():
     wh, wa, walk = build_walk(a.city)
     bj = build_boundary()
     th, ta = build_transit(gtfs, walk, rail, rail_info if rail else None, json.loads(bj)['features'][0]['geometry'])
+    built = build_new_paths(a.city, wa, ta)
 
     shutil.rmtree(OUT / 'bin', ignore_errors=True)
     (OUT / 'bin').mkdir(parents=True)
     files = {'walk': write('walk', pack(wh, wa), OUT), 'transit': write('transit', pack(th, ta), OUT)}
+    if built: files['newpaths'] = write('newpaths', pack(*built), OUT)
     files['boundary'] = fn = f'bin/boundary.{hashlib.sha256(bj).hexdigest()[:12]}.geojson'
     (OUT / fn).write_bytes(bj)
     print(f'  {fn}: {len(bj) / 1e3:.0f} kB')
     manifest = {'generated_at': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'), 'files': files,
-                'osm_timestamp': wh['osm_timestamp'], 'gtfs': th['feed'], 'dayTypes': th['dayTypes']}
+                'osm_timestamp': wh['osm_timestamp'], 'gtfs': th['feed'], 'dayTypes': th['dayTypes'],
+                'newPaths': built and built[0]['source']}
     (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=1))
     if a.urbanblogs: publish(a.urbanblogs.expanduser())
 

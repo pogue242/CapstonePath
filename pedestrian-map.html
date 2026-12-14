@@ -36,6 +36,8 @@
   .legend label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
   .legend .head { font-weight: 600; margin-top: 4px; }
   .opt { font-size: 13px; color: var(--fg); display: flex; align-items: center; gap: 5px; cursor: pointer; }
+  .opt[hidden] { display: none; }
+  .saved { margin: 6px 0; padding: 4px 8px; border-left: 3px solid #e6007e; }
   .leaflet-container.routing { cursor: crosshair; }
   button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
   .swatch { width: 22px; height: 0; border-top: 4px solid; }
@@ -120,6 +122,8 @@
   <button id="view" class="secondary" type="button" title="Show the paths in the area currently on screen">Load current view</button>
   <label class="opt" title="Never use stairs (unless tagged with a wheelchair ramp) or ways tagged wheelchair=no"><input type="checkbox" id="optSteps"> Step-free</label>
   <label class="opt" title="Use elevation: uphill and steep downhill cost more (Tobler hiking function)"><input type="checkbox" id="optHills"> Weigh hills</label>
+  <label class="opt" hidden title="Paths in Austria's official network (GIP) that OpenStreetMap lacks. On: shown on the map, and routes may use them"><input type="checkbox" id="optOfficial"> <span class="swatch" style="border-color:#e6007e"></span> New paths: official</label>
+  <label class="opt" hidden title="Missing paths our model found in four test districts (Favoriten, Innere Stadt, Mariahilf, Simmering), checked against the official network. On: shown on the map, and routes may use them"><input type="checkbox" id="optModel"> <span class="swatch" style="border-color:#00a394"></span> New paths: found by our model</label>
   <div id="status" role="status">Type an origin and a destination, or turn on “Pick on map” and click. Use the place box to show the path overview.</div>
 </header>
 <div id="map"></div>
@@ -141,6 +145,7 @@ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     'Transit: <a href="https://www.data.gv.at/katalog/dataset/wiener-linien-fahrplandaten-gtfs-wien">Wiener Linien</a> (CC BY 4.0), ' +
     'rail: <a href="https://data.mobilitaetsverbuende.at">Mobilitätsverbünde Österreich OG</a> ' +
     'via <a href="https://www.transit.land">Transitland</a> · ' +
+    'Official paths: <a href="https://www.gip.gv.at">GIP Österreich</a> (CC BY 4.0) · ' +
     'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>'
 }).addTo(map);
 
@@ -295,10 +300,28 @@ function unpack(buf) {
 const loadPart = async name => unpack(await gunzip(await fetchCached(DATA_DIR + (await getManifest()).files[name])));
 
 const WAY_STEPFREE_BLOCKED = 1; // wayFlags bit, set by the build script (stairs without a ramp, or wheelchair=no)
+// New paths (not in OSM) carry the bit of their source; routes use them only if opt.extra has that bit too.
+const WAY_OFFICIAL = 4, WAY_MODEL = 8, WAY_NEW = WAY_OFFICIAL | WAY_MODEL;
+
+// Lay the new paths over the OSM network: their nodes and ways are numbered after the walk file's own.
+function addNewPaths({ a }, X) {
+  if (X.h.walkNodes !== a.nodeLat.length) throw new Error('newpaths was built for a different walk network.');
+  const join = (p, q) => { const r = new p.constructor(p.length + q.length); r.set(p); r.set(q, p.length); return r; };
+  const ways = a.wayCat.length, end = a.wayOff[ways];
+  return {
+    ...a, nodeLat: join(a.nodeLat, X.a.nodeLat), nodeLon: join(a.nodeLon, X.a.nodeLon),
+    wayOff: join(a.wayOff, X.a.wayOff.subarray(1).map(o => o + end)), wayNodes: join(a.wayNodes, X.a.wayNodes),
+    wayEle: join(a.wayEle, X.a.wayEle), wayFlags: join(a.wayFlags, X.a.wayFlags),
+    wayCat: join(a.wayCat, new Uint8Array(X.a.wayFlags.length)), // category 0: not part of the OSM path layers
+  };
+}
 
 // The walkable network: every way the old page routed on (pedestrian ways plus ordinary walkable streets).
 const loadWalk = once(async () => {
-  const { h, a } = await loadPart('walk');
+  const hasNew = (await getManifest()).files.newpaths;
+  const [walk, X] = await Promise.all([loadPart('walk'),
+    hasNew ? loadPart('newpaths').catch(err => { console.warn('New paths unavailable:', err); return null; }) : null]);
+  const h = walk.h, a = X ? addNewPaths(walk, X) : walk.a, osmWays = walk.a.wayCat.length;
   const N = a.nodeLat.length, nw = a.wayCat.length;
   const lat = new Float64Array(N), lon = new Float64Array(N);
   for (let i = 0; i < N; i++) { lat[i] = a.nodeLat[i] / 1e7; lon[i] = a.nodeLon[i] / 1e7; }
@@ -311,7 +334,7 @@ const loadWalk = once(async () => {
     }
     bounds.set([s, ww, n, e], w * 4);
   }
-  return { h, a, N, nw, lat, lon, bounds, graph: null, comp: {}, grid: null };
+  return { h, a, X, osmWays, N, nw, lat, lon, bounds, graph: null, comp: {}, grid: null };
 });
 
 // Does any point of the way fall inside the box? (bounds check first as a quick reject)
@@ -466,7 +489,8 @@ function graphOf(W) {
 // Cost of an edge: metres, or seconds when opt.hills or opt.seconds is on (then uphill and downhill differ).
 // `reverse` prices walking the edge backwards, for searches that run from the destination.
 function edgeCost(W, G, e, opt, reverse) {
-  if (opt.stepFree && (W.a.wayFlags[G.way[e]] & WAY_STEPFREE_BLOCKED)) return Infinity;
+  const f = W.a.wayFlags[G.way[e]];
+  if ((opt.stepFree && (f & WAY_STEPFREE_BLOCKED)) || ((f & WAY_NEW) && !(f & opt.extra))) return Infinity;
   const d = G.dist[e];
   if (!opt.hills) return opt.seconds ? d / WALK_SPEED : d;
   const r = G.rise[e];
@@ -474,7 +498,8 @@ function edgeCost(W, G, e, opt, reverse) {
 }
 
 // Snapping a point to a tiny isolated fragment would make routing fail, so snap only to the main network
-// (computed separately for step-free routing, where stairs split the graph).
+// (computed separately for step-free routing, where stairs split the graph). New paths never count here, so a point
+// snaps to the same place, and times compare like for like, whether they are on or off.
 function mainComponent(W, stepFree) {
   const key = stepFree ? 'sf' : 'all';
   if (W.comp[key]) return W.comp[key];
@@ -487,7 +512,8 @@ function mainComponent(W, stepFree) {
     while (sp) {
       const u = stack[--sp]; size++;
       for (let e = G.start[u]; e < G.start[u + 1]; e++) {
-        if (stepFree && (W.a.wayFlags[G.way[e]] & WAY_STEPFREE_BLOCKED)) continue;
+        const f = W.a.wayFlags[G.way[e]];
+        if ((f & WAY_NEW) || (stepFree && (f & WAY_STEPFREE_BLOCKED))) continue;
         const v = G.to[e];
         if (lab[v] < 0) { lab[v] = c; stack[sp++] = v; }
       }
@@ -594,13 +620,101 @@ function snapBoth(W, a, b, opt) {
   return [A, B];
 }
 
+const MIN_GAIN = 5; // s; a new path that saves less than this isn't worth leaving the OSM route for
+
+// The best walk, and with new paths on (opt.extra) the best one without them too, as r.base.
+function bestWalk(W, from, to, opt) {
+  const r = walkPath(W, from, to, opt);
+  if (!r || !opt.extra) return r;
+  const base = walkPath(W, from, to, { ...opt, extra: 0 });
+  return base && base.seconds - r.seconds < MIN_GAIN ? { ...base, base } : { ...r, base };
+}
+
 async function computeRoute(a, b, opt = {}) {
   const W = await loadWalk();
   const [A, B] = snapBoth(W, a, b, opt);
-  const r = walkPath(W, A.node, B.node, opt);
+  const r = bestWalk(W, A.node, B.node, opt);
   if (r) return r;
   throw new Error('No walking connection found between these points.');
 }
+
+// The parts of a walk that run on new paths, as [{ src, path (its entry in the data file), latlngs, meters }].
+function newStretches(W, path, opt) {
+  const out = [];
+  if (!opt.extra || !W.X) return out;
+  const G = graphOf(W);
+  let cur = null;
+  for (let i = 1; i < path.length; i++) {
+    const u = path[i - 1], v = path[i];
+    let best = Infinity, e = -1; // the edge the search took; on a tie OSM's own, which comes first
+    for (let k = G.start[u]; k < G.start[u + 1]; k++) if (G.to[k] === v) { const c = edgeCost(W, G, k, opt); if (c < best) { best = c; e = k; } }
+    const w = G.way[e] - W.osmWays, p = w >= 0 ? W.X.a.wayPath[w] : -1; // -1: OSM, or a copy of an OSM edge
+    if (p < 0) { cur = null; continue; }
+    const info = W.X.h.paths[p];
+    if (!cur || cur.path !== info) out.push(cur = { src: info.src, path: info, latlngs: [[W.lat[u], W.lon[u]]], meters: 0 });
+    cur.latlngs.push([W.lat[v], W.lon[v]]); cur.meters += G.dist[e];
+  }
+  return out;
+}
+
+/* ---------- 8b. New paths: layers, toggles and what a route gains from them ---------- */
+const NEW_PATHS = {
+  official: { bit: WAY_OFFICIAL, color: '#e6007e', box: document.getElementById('optOfficial'), what: 'official paths that OpenStreetMap lacks' },
+  model:    { bit: WAY_MODEL,    color: '#00a394', box: document.getElementById('optModel'), what: 'missing paths found by our model and confirmed by the official network' },
+};
+const newStyle = src => Object.values(NEW_PATHS).find(s => s.bit === src);
+const PATH_TYPES = { footpath: 'Footpath', stairs: 'Stairs', estate_passage: 'Passage through a housing block', historic_passage: 'Historic passage' };
+const pathType = p => PATH_TYPES[p.type] || 'Path';
+const extraPaths = () => Object.values(NEW_PATHS).reduce((m, s) => m | (s.box.checked ? s.bit : 0), 0);
+
+function newPathPopup(p) {
+  const ranks = Object.entries(p.ranks || {}).map(([m, r]) => `model ${m} (rank ${r})`).join(', ');
+  return `<b>${pathType(p)}</b>, ${p.len} m<br>` + (p.src === WAY_OFFICIAL
+    ? `In Austria's official network (GIP), not in OpenStreetMap.${ranks ? `<br>Also found by our ${ranks}.` : ''}`
+    : `Found by our model ${p.model} (rank ${p.rank}), and confirmed by the official network (GIP). Not in OpenStreetMap.`) +
+    (p.joins < 2 ? '<br><span class="muted">Routes can\'t pass through: it ' + (p.joins ? 'joins the mapped network at one end only' : 'doesn\'t join the mapped network') + '.</span>' : '') +
+    `<br><span class="muted">${escapeHtml(p.gap)}</span>`;
+}
+
+// Each source's layer is built the first time it is switched on.
+function newPathLayer(W, s) {
+  if (s.layer) return s.layer;
+  s.layer = L.layerGroup();
+  for (let w = W.osmWays; w < W.nw; w++) {
+    const i = W.X.a.wayPath[w - W.osmWays], p = W.X.h.paths[i];
+    if (i < 0 || p.src !== s.bit) continue;
+    const pts = [];
+    for (let k = W.a.wayOff[w]; k < W.a.wayOff[w + 1]; k++) pts.push([W.lat[W.a.wayNodes[k]], W.lon[W.a.wayNodes[k]]]);
+    L.polyline(pts, { color: s.color, weight: 4, opacity: 0.9 })
+      .on('click', ev => { if (!routeMode) L.popup().setLatLng(ev.latlng).setContent(newPathPopup(p)).openOn(map); })
+      .addTo(s.layer);
+  }
+  return s.layer;
+}
+
+loadWalk().then(W => { if (W.X) for (const s of Object.values(NEW_PATHS)) s.box.closest('label').hidden = false; }, () => {});
+for (const [key, s] of Object.entries(NEW_PATHS)) s.box.addEventListener('change', async () => {
+  const W = await loadWalk(), layer = newPathLayer(W, s), c = W.X.h.counts[key];
+  if (s.box.checked) layer.addTo(map); else map.removeLayer(layer);
+  if (pts.A && pts.B) doRoute();
+  else statusEl.textContent = s.box.checked ? `Showing ${c.n.toLocaleString()} ${s.what} (${c.km} km). Routes can now use them.` : 'Those new paths are off: routes no longer use them.';
+});
+
+const dur = s => (s < 90 ? Math.round(s) + ' s' : mins(s));
+// "Uses 1 new path: footpath, 84 m (official)", for the panel. `stretches` come from newStretches().
+function usedText(stretches) {
+  const by = new Map();
+  for (const x of stretches) by.set(x.path, (by.get(x.path) || 0) + x.meters);
+  const real = [...by].filter(([, m]) => m >= 1); // not the metre or less where one path only touches another
+  if (!real.length) return '';
+  const source = p => (p.src === WAY_OFFICIAL ? 'official' : 'found by our model');
+  return `Uses ${real.length} new path${real.length > 1 ? 's' : ''}: ` + real.map(([p, m]) => `${pathType(p).toLowerCase()}, ${Math.round(m)} m (${source(p)})`).join('; ') + '.' +
+    (real.some(([p]) => /passage/.test(p.type)) ? ' Passages can be gated or closed at night; the data doesn\'t say.' : '');
+}
+const savedBox = (headline, stretches) => {
+  const used = usedText(stretches);
+  return `<div class="saved"><b>${headline}</b>${used ? `<div class="muted">${used}</div>` : ''}</div>`;
+};
 
 /* ---------- 9. Transit: Wiener Linien timetable, Connection Scan Algorithm ----------
    The build script keeps one typical weekday, Saturday and Sunday from the GTFS feed. A trip is a pattern (its stops)
@@ -701,6 +815,31 @@ function connections(T, day) {
   return (T.conn[day] = C);
 }
 
+// Footpaths between stops (metres; 65535 = none), precomputed on the OSM network. The new paths' file lists the pairs
+// they bring closer, for each choice of toggles; those replace or add to the usual ones.
+function transfers(W, T, opt) {
+  const a = T.a, dist = opt.stepFree ? a.fpDistStepFree : a.fpDist;
+  if (!opt.extra || !W.X) return { off: a.fpOff, to: a.fpTo, dist };
+  const key = (opt.stepFree ? 'StepFree_' : '_') + opt.extra, cache = (T.transfers ??= {});
+  if (cache[key]) return cache[key];
+  const x = W.X.a, nearer = x['fpDist' + key], byStop = new Map();
+  for (let i = 0; i < nearer.length; i++) if (nearer[i] !== 65535) {
+    if (!byStop.has(x.fpFrom[i])) byStop.set(x.fpFrom[i], new Map());
+    byStop.get(x.fpFrom[i]).set(x.fpTo[i], nearer[i]);
+  }
+  const off = new Uint32Array(T.ns + 1), to = [], d = [];
+  for (let s = 0; s < T.ns; s++) {
+    const mine = new Map(byStop.get(s));
+    for (let f = a.fpOff[s]; f < a.fpOff[s + 1]; f++) {
+      const t = a.fpTo[f];
+      to.push(t); d.push(Math.min(dist[f], mine.get(t) ?? 65535)); mine.delete(t);
+    }
+    for (const [t, m] of mine) { to.push(t); d.push(m); }
+    off[s + 1] = to.length;
+  }
+  return (cache[key] = { off, to: Uint16Array.from(to), dist: Uint16Array.from(d) });
+}
+
 const MAX_RIDES = 5;      // vehicles per journey the search considers
 const WALK_AVERSE = 3;    // the least-walking search counts each minute of walking as this many
 
@@ -708,9 +847,9 @@ const WALK_AVERSE = 3;    // the least-walking search counts each minute of walk
 // reached in round k-1, so the rounds give every useful trade-off between arrival time and number of changes.
 // access[s] / egress[s]: real walking seconds origin→stop and stop→destination (Infinity if too far). `wf` scales
 // every walk (access, transfers, egress) while searching, which makes the search prefer less walking; the journeys
-// it returns carry real times.
-function csaRounds(T, C, t0, access, egress, walkOnly, opt, wf = 1) {
-  const ns = T.ns, a = T.a, fpd = opt.stepFree ? a.fpDistStepFree : a.fpDist;
+// it returns carry real times. `fp`: the footpaths between stops, from transfers().
+function csaRounds(T, C, t0, access, egress, walkOnly, fp, wf = 1) {
+  const ns = T.ns;
   let lo = 0, hi = C.n; // first connection departing at or after t0
   while (lo < hi) { const m = (lo + hi) >> 1; if (C.dep[m] < t0) lo = m + 1; else hi = m; }
   const R0 = { ready: new Float64Array(ns).fill(Infinity), kind: new Uint8Array(ns) }; // kind 1: walked from the origin
@@ -734,22 +873,22 @@ function csaRounds(T, C, t0, access, egress, walkOnly, opt, wf = 1) {
       arrived[s] = t; R.alightC[s] = c; R.boardC[s] = tripBoard[trip];
       if (t + egress[s] * wf < best) { best = t + egress[s] * wf; bestStop = s; }
       if (t + CHANGE < R.ready[s]) { R.ready[s] = t + CHANGE; R.kind[s] = 2; improved = true; }
-      for (let f = a.fpOff[s]; f < a.fpOff[s + 1]; f++) {
-        if (fpd[f] === 65535) continue;
-        const s2 = a.fpTo[f], t2 = t + fpd[f] / WALK_SPEED * wf + CHANGE;
+      for (let f = fp.off[s]; f < fp.off[s + 1]; f++) {
+        if (fp.dist[f] === 65535) continue;
+        const s2 = fp.to[f], t2 = t + fp.dist[f] / WALK_SPEED * wf + CHANGE;
         if (t2 < R.ready[s2]) { R.ready[s2] = t2; R.kind[s2] = 3; R.from[s2] = s; improved = true; }
       }
     }
     rounds.push(R);
-    if (bestStop >= 0) { found.push(journey(T, C, rounds, k, bestStop, access, egress, fpd)); bestSoFar = best; }
+    if (bestStop >= 0) { found.push(journey(T, C, rounds, k, bestStop, access, egress, fp)); bestSoFar = best; }
     if (!improved) break; // nothing new to board from, so more rounds can't help
   }
   return found;
 }
 
 // Follow round k's pointers back from the last stop: ride legs, the walks between them, and the walk from the origin.
-function journey(T, C, rounds, k, last, access, egress, fpd) {
-  const a = T.a, legs = [{ kind: 'walk', fromStop: last, toStop: -1, seconds: egress[last] }];
+function journey(T, C, rounds, k, last, access, egress, fp) {
+  const legs = [{ kind: 'walk', fromStop: last, toStop: -1, seconds: egress[last] }];
   for (let s = last, r = k; r > 0;) {
     const R = rounds[r], ca = R.alightC[s], cb = R.boardC[s], b = C.from[cb];
     legs.push({ kind: 'ride', trip: C.trip[ca], from: b, to: s, i: C.seq[cb], j: C.seq[ca] + 1, dep: C.dep[cb], arr: C.arr[ca] });
@@ -758,7 +897,7 @@ function journey(T, C, rounds, k, last, access, egress, fpd) {
     if (r === 0) { legs.push({ kind: 'walk', fromStop: -1, toStop: b, seconds: access[b] }); break; }
     if (rounds[r].kind[b] === 3) {
       const f0 = rounds[r].from[b];
-      let d = 0; for (let f = a.fpOff[f0]; f < a.fpOff[f0 + 1]; f++) if (a.fpTo[f] === b) d = fpd[f];
+      let d = 0; for (let f = fp.off[f0]; f < fp.off[f0 + 1]; f++) if (fp.to[f] === b) d = fp.dist[f];
       legs.push({ kind: 'walk', fromStop: f0, toStop: b, seconds: d / WALK_SPEED });
       s = f0;
     } else s = b; // changed vehicles at the same stop
@@ -797,8 +936,14 @@ function paretoOptions(opts) {
 async function transitRoute(a, b, opt, when) {
   const [W, T] = await Promise.all([loadWalk(), loadTransit()]);
   const [A, B] = snapBoth(W, a, b, opt);
-  const o = { ...opt, seconds: true };
-  const walk = walkPath(W, A.node, B.node, o);
+  const res = planTrip(W, T, A, B, { ...opt, seconds: true }, when);
+  // With new paths on, plan the trip without them too, to show what they save.
+  if (opt.extra) res.base = planTrip(W, T, A, B, { ...opt, seconds: true, extra: 0 }, when).options;
+  return res;
+}
+
+function planTrip(W, T, A, B, o, when) {
+  const walk = bestWalk(W, A.node, B.node, o);
   const acc = search(W, A.node, o, { limit: MAX_ACCESS }).g;
   const egr = search(W, B.node, o, { limit: MAX_ACCESS, reverse: true }).g;
   // Step-free: some U-Bahn platforms are reached through an assumed lift link (see stopNodeOf), which adds its time.
@@ -807,7 +952,8 @@ async function transitRoute(a, b, opt, when) {
     return v <= MAX_ACCESS ? v : Infinity;
   });
   const C = connections(T, when.day), access = stopTimes(acc), egress = stopTimes(egr), w = walk ? walk.seconds : Infinity;
-  const options = [...csaRounds(T, C, when.t, access, egress, w, o), ...csaRounds(T, C, when.t, access, egress, w, o, WALK_AVERSE)];
+  const fp = transfers(W, T, o);
+  const options = [...csaRounds(T, C, when.t, access, egress, w, fp), ...csaRounds(T, C, when.t, access, egress, w, fp, WALK_AVERSE)];
   if (walk) options.push({ kind: 'walk', path: walk.path, meters: walk.meters, rides: 0, leave: when.t,
                            arrive: when.t + walk.seconds, walkSec: walk.seconds, sig: 'walk' });
   return { W, T, A, B, walk, o, options: paretoOptions(options) };
@@ -993,12 +1139,20 @@ async function resolve(which) {
 const addLine = (latlngs, style) => { const l = L.polyline(latlngs, { pane: 'routes', ...style }).addTo(routeLayer); routeLines.push(l); return l; };
 const WALK_STYLE = { color: '#0b6ef3', weight: 6, opacity: 0.85 };
 
-// Draw one option on the map and return its step list (HTML) and the stations whose lifts it assumes.
+// Draw a walk, with the parts on new paths in their source's colour on top. Returns those parts.
+function drawWalk(W, path, opt, style) {
+  addLine(path.map(i => [W.lat[i], W.lon[i]]), style);
+  const fresh = newStretches(W, path, opt);
+  for (const x of fresh) addLine(x.latlngs, { color: newStyle(x.src).color, weight: 7, opacity: 1 });
+  return fresh;
+}
+
+// Draw one option on the map and return its step list (HTML), the stations whose lifts it assumes and the new paths used.
 function drawOption(res, opt, when) {
-  const { W, T, A, B, o } = res, a = T.a, day = when.day;
+  const { W, T, A, B, o } = res, a = T.a, day = when.day, fresh = [];
   if (opt.kind === 'walk') {
-    addLine(opt.path.map(i => [W.lat[i], W.lon[i]]), WALK_STYLE);
-    return { steps: `<li>Walk all the way: ${(opt.meters / 1000).toFixed(2)} km, ${mins(opt.walkSec)}</li>`, lifts: new Set() };
+    fresh.push(...drawWalk(W, opt.path, o, WALK_STYLE));
+    return { fresh, steps: `<li>Walk all the way: ${(opt.meters / 1000).toFixed(2)} km, ${mins(opt.walkSec)}</li>`, lifts: new Set() };
   }
   const items = [], lifts = new Set();
   let t = opt.leave;
@@ -1006,7 +1160,7 @@ function drawOption(res, opt, when) {
     if (leg.kind === 'walk') {
       const from = leg.fromStop < 0 ? A.node : stopNodeOf(T, leg.fromStop, o), to = leg.toStop < 0 ? B.node : stopNodeOf(T, leg.toStop, o);
       const p = from !== to && walkPath(W, from, to, o);
-      if (p) addLine(p.path.map(i => [W.lat[i], W.lon[i]]), { ...WALK_STYLE, weight: 5, dashArray: '2 8', lineCap: 'round' });
+      if (p) fresh.push(...drawWalk(W, p.path, o, { ...WALK_STYLE, weight: 5, dashArray: '2 8', lineCap: 'round' }));
       const viaLift = [leg.fromStop, leg.toStop].filter(s => assumesLift(T, s, o));
       const viaRail = [leg.fromStop, leg.toStop].some(s => railLift(T, s, o));
       for (const s of viaLift) lifts.add(stationName(T, s));
@@ -1033,7 +1187,17 @@ function drawOption(res, opt, when) {
       t = leg.arr;
     }
   }
-  return { steps: items.join(''), lifts };
+  return { steps: items.join(''), lifts, fresh };
+}
+
+// What the new paths change about the best option for this preference, e.g. "New paths: arrives 4 min earlier (12:31, not 12:35)".
+function tripGain(res, pref) {
+  const first = list => [...list].sort(byKey(PREFS[pref].key))[0], x = first(res.options), y = first(res.base);
+  if (!y) return 'Only possible with the new paths';
+  const time = y.arrive - x.arrive, walk = y.walkSec - x.walkSec, parts = [];
+  if (Math.abs(time) >= 30) parts.push(`arrives ${dur(Math.abs(time))} ${time > 0 ? 'earlier' : 'later'} (${hhmm(x.arrive)}, not ${hhmm(y.arrive)})`);
+  if (Math.abs(walk) >= 30) parts.push(`${parts.length ? 'with' : 'has'} ${dur(Math.abs(walk))} ${walk > 0 ? 'less' : 'more'} walking`);
+  return time >= 30 || walk >= 30 ? `New paths: ${PREFS[pref].label.toLowerCase()} option ${parts.join(', ')}` : 'New paths don\'t save time on this trip';
 }
 
 const changesText = n => (n ? `${n} change${n > 1 ? 's' : ''}` : 'no changes');
@@ -1042,6 +1206,8 @@ function optionChips(T, opt, day) {
   return opt.legs.filter(l => l.kind === 'ride')
     .map(l => lineChip(T.h.lines[T.a.patLine[T.a[`trip_${day}_pat`][l.trip]]])).join(' <span class="muted">›</span> ');
 }
+
+const NEW_STEPFREE = 'New paths marked as stairs are avoided, but kerbs, gates and surfaces on new paths aren\'t recorded.';
 
 // Phones fold the chosen route's steps behind its heading too (res.showSteps, closed for each new search).
 
@@ -1054,12 +1220,13 @@ function showOptions(res, when, pref, index = 0) {
   for (const k in PREFS) { const b = best(k); badges.set(b, [...(badges.get(b) || []), PREFS[k].label]); }
   const sel = opts[Math.min(index, opts.length - 1)];
   clearRouteLine();
-  const { steps, lifts } = drawOption(res, sel, when);
+  const { steps, lifts, fresh } = drawOption(res, sel, when);
+  const gain = res.base ? savedBox(tripGain(res, pref), fresh) : '';
   // Step-free and lift caveats. Phones fold them behind their own button (res.showAccess, closed for each new search).
   const access = (o.stepFree ? 'Step-free: walking and U-Bahn stations per OpenStreetMap and Wiener Linien' +
       (T.h.feed.rail ? `; S-Bahn platforms per ÖBB station data${T.h.railNoStepFree.length ? `, which lists no step-free access at ` +
         `${T.h.railNoStepFree.map(escapeHtml).join(', ')} (avoided)` : ''}` : '') +
-      '. Whether a vehicle is low-floor isn\'t in the data. ' : '') +
+      '. Whether a vehicle is low-floor isn\'t in the data. ' + (o.extra ? NEW_STEPFREE + ' ' : '') : '') +
     (lifts.size ? `Assumes the lifts at ${[...lifts].map(escapeHtml).join(', ')}: Wiener Linien says every U-Bahn station has them, ` +
       `but OpenStreetMap doesn't yet connect ${lifts.size > 1 ? 'these platforms' : 'this platform'} to a lift. Lifts can be out of service; check before you travel.` : '');
   const cards = opts.map((x, i) =>
@@ -1070,7 +1237,7 @@ function showOptions(res, when, pref, index = 0) {
     `<div class="muted">${x.kind === 'walk' ? '' : changesText(x.changes) + ' · '}${mins(x.walkSec)} walking</div></div>`).join('');
   itinEl.innerHTML =
     `<div class="prefrow">${Object.entries(PREFS).map(([k, v]) =>
-      `<button type="button" class="pref${k === pref ? ' active' : ''}" data-pref="${k}">${v.label}</button>`).join('')}</div>` +
+      `<button type="button" class="pref${k === pref ? ' active' : ''}" data-pref="${k}">${v.label}</button>`).join('')}</div>` + gain +
     // The option cards fold away behind one button (res.showAll, closed for each new search); the chosen route's
     // steps stay visible, and the preference buttons above pick which option that is.
     (opts.length > 1
@@ -1123,7 +1290,7 @@ async function doRoute() {
   try {
     setBusy(true, 'Finding places…');
     const a = await resolve('A'), b = await resolve('B');
-    const opt = { stepFree: optSteps.checked, hills: optHills.checked };
+    const opt = { stepFree: optSteps.checked, hills: optHills.checked, extra: extraPaths() };
     const flags = [opt.stepFree && 'step-free', opt.hills && 'hill-aware'].filter(Boolean).join(', ');
     if (modeEl.value === 'transit') {
       setBusy(true, 'Loading the network and timetable, then routing…');
@@ -1138,9 +1305,22 @@ async function doRoute() {
     setBusy(true, 'Loading the walkable network and routing…');
     const r = await computeRoute(a, b, opt);
     clearRouteLine();
-    addLine(r.path.map(n => [walkData.lat[n], walkData.lon[n]]), WALK_STYLE);
-    map.fitBounds(routeLines[0].getBounds(), { padding: [50, 50] });
-    setBusy(false, `Route: ${(r.meters / 1000).toFixed(2)} km, about ${mins(r.seconds)} on foot${flags ? ' (' + flags + ')' : ''}.`);
+    const W = await loadWalk(), saved = r.base ? r.base.seconds - r.seconds : 0;
+    // The route without the new paths stays visible underneath, dashed, where it differs.
+    if (saved) addLine(r.base.path.map(n => [W.lat[n], W.lon[n]]), { color: '#5d6877', weight: 4, opacity: 0.9, dashArray: '6 7' });
+    const fresh = drawWalk(W, r.path, opt, WALK_STYLE);
+    let gain = '';
+    if (opt.extra) {
+      gain = r.base === null ? 'Only possible with the new paths' : saved ? `New paths save ${dur(saved)}` : 'New paths don\'t save time on this route';
+      const less = r.base ? Math.round(r.base.meters - r.meters) : 0;
+      itinEl.innerHTML = `<h3>${mins(r.seconds)} on foot · ${(r.meters / 1000).toFixed(2)} km</h3>` + savedBox(gain, fresh) +
+        (saved ? `<div class="muted">Without them: ${mins(r.base.seconds)}, ${(r.base.meters / 1000).toFixed(2)} km` +
+          `${less >= 1 ? ` (${less} m longer)` : ''}, shown dashed.</div>` : '') +
+        (opt.stepFree ? `<div class="muted">${NEW_STEPFREE}</div>` : '');
+      itinEl.hidden = false;
+    }
+    map.fitBounds(L.featureGroup(routeLines).getBounds(), { padding: [50, 50] });
+    setBusy(false, `Route: ${(r.meters / 1000).toFixed(2)} km, about ${mins(r.seconds)} on foot${flags ? ' (' + flags + ')' : ''}.${gain ? ' ' + gain + '.' : ''}`);
   } catch (err) {
     setBusy(false, err.message);
   }
