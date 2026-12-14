@@ -659,8 +659,8 @@ function newStretches(W, path, opt) {
 
 /* ---------- 8b. New paths: layers, toggles and what a route gains from them ---------- */
 const NEW_PATHS = {
-  official: { bit: WAY_OFFICIAL, color: '#e6007e', box: document.getElementById('optOfficial'), what: 'official paths that OpenStreetMap lacks' },
-  model:    { bit: WAY_MODEL,    color: '#00a394', box: document.getElementById('optModel'), what: 'missing paths found by our model and confirmed by the official network' },
+  official: { bit: WAY_OFFICIAL, color: '#e6007e', box: document.getElementById('optOfficial'), what: n => `${n} official paths that OpenStreetMap lacks` },
+  model:    { bit: WAY_MODEL,    color: '#00a394', box: document.getElementById('optModel'), what: (n, gaps) => `${n} routes found by our models, covering ${gaps} missing paths confirmed by the official network` },
 };
 const newStyle = src => Object.values(NEW_PATHS).find(s => s.bit === src);
 const PATH_TYPES = { footpath: 'Footpath', stairs: 'Stairs', estate_passage: 'Passage through a housing block', historic_passage: 'Historic passage' };
@@ -695,9 +695,10 @@ function newPathLayer(W, s) {
 loadWalk().then(W => { if (W.X) for (const s of Object.values(NEW_PATHS)) s.box.closest('label').hidden = false; }, () => {});
 for (const [key, s] of Object.entries(NEW_PATHS)) s.box.addEventListener('change', async () => {
   const W = await loadWalk(), layer = newPathLayer(W, s), c = W.X.h.counts[key];
+  const gaps = new Set(W.X.h.paths.filter(p => p.src === s.bit).map(p => p.gap)).size; // several model routes can run along one missing path
   if (s.box.checked) layer.addTo(map); else map.removeLayer(layer);
   if (pts.A && pts.B) doRoute();
-  else statusEl.textContent = s.box.checked ? `Showing ${c.n.toLocaleString()} ${s.what} (${c.km} km). Routes can now use them.` : 'Those new paths are off: routes no longer use them.';
+  else statusEl.textContent = s.box.checked ? `Showing ${s.what(c.n.toLocaleString(), gaps.toLocaleString())} (${c.km} km). Routes can now use them.` : 'Those new paths are off: routes no longer use them.';
 });
 
 const dur = s => (s < 90 ? Math.round(s) + ' s' : mins(s));
