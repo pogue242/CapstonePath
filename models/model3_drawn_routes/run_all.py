@@ -16,6 +16,8 @@ OLD_DIR = "outputs/model2/data/photo_retrain/all5"
 
 STEPS = model2.STEPS + [
     ("cpu", f"{M3}/city_splits.py", [], {}),
+    ("cpu", "experiments/cities_in_training.py", ["cv"], {}),
+    ("cpu", "experiments/cities_in_training.py", ["test"], {}),
 ] + [s for c in TRAIN_CITIES + ["linz"] for s in (
     ("cpu", "pipeline/photo/plan_city.py", [c, "19", "basemap"], {}),
     ("cpu", "pipeline/photo/download.py", [c, "tiles_citywide_z19.json", "8", "basemap"], {}),
@@ -35,6 +37,7 @@ STEPS = model2.STEPS + [
     ("cpu", f"{M3}/city_photo.py", ["feats", c, RUN], {}),
 )] + [
     ("cpu", f"{M3}/test.py", [RUN, "1", RUN], {}),
+    ("cpu", "analysis/model3_breakdown.py", [], {}),
 ]
 
 if __name__ == "__main__":

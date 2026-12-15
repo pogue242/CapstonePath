@@ -9,6 +9,7 @@ import pandas as pd
 from core import config, runlog
 from core.io import boundary, gip, osm
 from core.labels import build as labels_build
+from core.labels import match as match_mod
 from core.labels import stations
 
 EXPECTED_VIENNA = {

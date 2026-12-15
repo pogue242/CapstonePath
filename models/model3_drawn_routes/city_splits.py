@@ -1,6 +1,5 @@
 # district roles and buffers for the other cities
 import json
-import sys
 from pathlib import Path
 
 import geopandas as gpd
@@ -9,8 +8,22 @@ import pandas as pd
 import shapely
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
-from figures.split_maps import SPLIT, fix
+
+SPLIT = {
+    "graz": {"Test": ["Gries", "Liebenau"], "Validation": ["Geidorf"]},
+    "klagenfurt": {"Test": ["Innere Stadt", "Völkermarkter Vorstadt"], "Validation": ["St. Ruprecht"]},
+    "salzburg": {"Test": ["Altstadt", "Maxglan"], "Validation": ["Parsch"]},
+    "innsbruck": {"Test": ["Wilten"], "Validation": ["Pradl"]},
+    "linz": "held_out",
+}
+
+
+def fix(name):
+    try:
+        return name.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return name
+
 
 D = ROOT / "outputs" / "model2" / "data" / "cities"
 BUF = 200.0
