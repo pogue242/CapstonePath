@@ -12,7 +12,7 @@ from matplotlib.lines import Line2D
 from pyproj import Transformer
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import pool as Q
 from models.model3_drawn_routes import score_routes as RS
 from figures import test_routes as S

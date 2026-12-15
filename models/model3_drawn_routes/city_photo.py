@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 
 
 import numpy as np
@@ -19,7 +19,7 @@ def _init_trace(city, run):
     from models.model3_drawn_routes import photo_drawing as PCm
     from models.model3_drawn_routes import trace_city as T
     from pipeline.photo import photo_common as PC
-    from missingpaths import config
+    from core import config
     PCm.SCALE = 1.0 / np.cos(np.radians(LAT[city]))
     os.environ["PHOTO_RUN"] = run
     PC.RUN = run
@@ -37,8 +37,8 @@ def trace(city, run, workers=4):
     from multiprocessing import Pool
     import geopandas as gpd
     from models.model3_drawn_routes import trace_city as T
-    from missingpaths import config
-    rdir = ROOT / "data" / "interim" / city / "rebuild" / "photo" / "runs" / run
+    from core import config
+    rdir = ROOT / "data" / "interim" / city / "pipeline" / "photo" / "runs" / run
     files = sorted(str(f) for f in (rdir / "prob_city").glob("*.tif"))
     rows = []
     with Pool(int(workers), initializer=_init_trace, initargs=(city, run)) as pool:
@@ -80,13 +80,13 @@ def prep_p_city(city, run):
     from models.model1_ranker import rank as R
     from pipeline import candidates as RC
     from pipeline import features as RF
-    from missingpaths import config
-    from missingpaths import pipeline as P
-    from missingpaths.graph import candidates as CG
-    from missingpaths.graph import walknet
-    from missingpaths.graph.distance import NetworkDistance
-    from missingpaths.io import gip
-    from missingpaths.labels import candidates_label as CL
+    from core import config
+    from core import stages as P
+    from core.graph import candidates as CG
+    from core.graph import walknet
+    from core.graph.distance import NetworkDistance
+    from core.io import gip
+    from core.labels import candidates_label as CL
     rd = R.run_dir(city, run)
     pc = gpd.read_file(rd / "photo_candidates_city.gpkg")
     g = walknet.load_graph(P.graph_path(city, "original"))
@@ -157,7 +157,7 @@ def p_osm(city, run):
     from models.model1_ranker import rank as R
     from models.model2_clean_labels.osm_features import CityOSM
     from models.model2_clean_labels.common import OSM_COLS
-    from missingpaths import config
+    from core import config
     rd = R.run_dir(city, run)
     X = pd.read_parquet(rd / "p_features.parquet", columns=["euclid"])
     e = pd.read_parquet(rd / "p_candidates.parquet", columns=["cand_id", "x1", "y1", "x2", "y2"]).set_index("cand_id")

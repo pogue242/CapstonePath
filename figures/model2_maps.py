@@ -10,7 +10,7 @@ import pandas as pd
 import shapely
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from figures import map_draw as F
 
 R = ROOT / "outputs" / "model2" / "results"

@@ -9,7 +9,7 @@ import pandas as pd
 import shapely
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import city_pools as N
 from models.model3_drawn_routes.city_pools import K, R
 from experiments import cities_in_training as A
@@ -17,7 +17,7 @@ from models.model2_clean_labels.osm_features import CityOSM
 
 
 def osm(run):
-    crs = gpd.read_file(K.ROOT / "data" / "interim" / "vienna" / "rebuild" / "vienna_gaps.gpkg", rows=1).crs
+    crs = gpd.read_file(K.ROOT / "data" / "interim" / "vienna" / "pipeline" / "vienna_gaps.gpkg", rows=1).crs
     o = CityOSM("vienna", crs)
     pfeat = pd.read_parquet(R.run_dir("vienna", run) / "p_labels.parquet", columns=["cand_id", "feature_id"]).set_index("cand_id")["feature_id"]
     for prefix in ("fold", "test"):

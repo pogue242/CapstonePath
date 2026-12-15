@@ -5,17 +5,17 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-import missingpaths
+sys.path.insert(0, str(ROOT))
+import core
 import geopandas as gpd
 import numpy as np
 import shapely
 
-from missingpaths import pipeline as P
-from missingpaths.imagery.tiles import tiles_for_bbox
-from missingpaths.io import gip, osm
-from missingpaths.rebuild import common as C
-from missingpaths.rebuild import osm_extra
+from core import stages as P
+from core.imagery.tiles import tiles_for_bbox
+from core.io import gip, osm
+from core import files as C
+from core.io import osm_extra
 
 CITIES = ROOT / "outputs" / "model2" / "data" / "cities"
 SQ, ZOOM = 160.0, 19

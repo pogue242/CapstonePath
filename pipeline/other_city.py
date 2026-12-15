@@ -5,15 +5,15 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
-from missingpaths import config
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
+from core import config
 
 from pipeline import missing_paths as S
-from missingpaths import pipeline as P
-from missingpaths.io import boundary
-from missingpaths.rebuild import common as C
-from missingpaths.rebuild import osm_extra
+from core import stages as P
+from core.io import boundary
+from core import files as C
+from core.io import osm_extra
 
 
 def main(city):

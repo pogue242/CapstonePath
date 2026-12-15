@@ -9,11 +9,11 @@ import pandas as pd
 import shapely
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths.graph.walknet import walkable_mask
+sys.path.insert(0, str(ROOT))
+from core.graph.walknet import walkable_mask
 
 VI = ROOT / "data" / "interim" / "vienna"
-TABLES = ROOT / "reports" / "rebuild" / "tables"
+TABLES = ROOT / "reports" / "pipeline" / "tables"
 TOUCH_M = 0.05
 WALK_AREA = (r'"(?:public_transport|highway|railway)"=>"platform"|"indoor"=>"corridor"'
              r'|"(?:area:)?highway"=>"(?:pedestrian|footway)"')
@@ -29,9 +29,9 @@ def touching(points, geoms):
 def read_noexit(crs):
     cache = VI / "osm_noexit.gpkg"
     if not cache.exists():
-        import missingpaths
+        import core
         import pyogrio
-        from missingpaths import config
+        from core import config
         bbox = tuple(gpd.read_file(VI / "districts.gpkg").to_crs(4326).total_bounds)
         pts = pyogrio.read_dataframe(config.osm_pbf_for("vienna"), layer="points", bbox=bbox,
                                      where="other_tags LIKE '%noexit%'")
@@ -41,7 +41,7 @@ def read_noexit(crs):
 
 
 def main():
-    u = gpd.read_file(VI / "rebuild" / "unjoined.gpkg")
+    u = gpd.read_file(VI / "pipeline" / "unjoined.gpkg")
     u = u.merge(pd.read_csv(TABLES / "vienna_unjoined_all.csv", usecols=["gap_id", "gip_confirms"]), on="gap_id")
     pts = shapely.points(u.x1.to_numpy(), u.y1.to_numpy())
     lines = gpd.read_file(VI / "osm_lines.gpkg").to_crs(u.crs)

@@ -5,9 +5,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths.imagery.tiles import SOURCES, Downloader, Source, append_manifest
-from missingpaths.rebuild import common as C
+sys.path.insert(0, str(ROOT))
+from core.imagery.tiles import SOURCES, Downloader, Source, append_manifest
+from core import files as C
 
 
 def layer_key(layer: str) -> str:

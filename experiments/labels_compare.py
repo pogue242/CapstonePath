@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 
 import geopandas as gpd
 import numpy as np
@@ -18,12 +18,12 @@ TYPE = {"footpath": "footpath", "estate_passage": "courtyard/passage", "historic
 
 def city_gaps(city):
     if city == "vienna":
-        return gpd.read_file(ROOT / "data" / "interim" / "vienna" / "rebuild" / "vienna_gaps.gpkg")
+        return gpd.read_file(ROOT / "data" / "interim" / "vienna" / "pipeline" / "vienna_gaps.gpkg")
     return gpd.read_file(M2 / "data" / "cities" / f"{city}_gaps.gpkg")
 
 
 def gaps_with_candidate(city):
-    d = ROOT / "data" / "interim" / city / "rebuild"
+    d = ROOT / "data" / "interim" / city / "pipeline"
     lab = pd.read_parquet(d / "candidate_labels.parquet", columns=["label", "feature_id"])
     m = set(lab.loc[lab["label"] == "positive", "feature_id"].dropna())
     if city != "vienna":

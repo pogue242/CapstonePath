@@ -27,7 +27,7 @@ def layer_key(layer: str = LAYER) -> str:
 
 
 def photo_dir(city: str) -> Path:
-    return ROOT / "data" / "interim" / city / "rebuild" / "photo"
+    return ROOT / "data" / "interim" / city / "pipeline" / "photo"
 
 
 def run_dir(city: str) -> Path:

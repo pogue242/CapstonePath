@@ -7,31 +7,31 @@ from multiprocessing import Pool
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import shapely
 
-from missingpaths import config
-from missingpaths import pipeline as P
-from missingpaths.graph import candidates as CG
-from missingpaths.graph import walknet
-from missingpaths.graph.distance import NetworkDistance
-from missingpaths.io import gip, osm
-from missingpaths.labels import candidates_label as CL
-from missingpaths.model import metrics
-from missingpaths.model import splits as MS
-from missingpaths.model.baseline import LogisticBaseline, RandomRanker
-from missingpaths.model.train import LGBMRanker
-from missingpaths.rebuild import common as C
-from missingpaths.rebuild import photo_sample as PS
-from missingpaths.rebuild.features import REBUILD_COLUMNS
+from core import config
+from core import stages as P
+from core.graph import candidates as CG
+from core.graph import walknet
+from core.graph.distance import NetworkDistance
+from core.io import gip, osm
+from core.labels import candidates_label as CL
+from core.model import metrics
+from core.model import splits as MS
+from core.model.baseline import LogisticBaseline, RandomRanker
+from core.model.train import LGBMRanker
+from core import files as C
+from core.imagery import photo_sample as PS
+from core.features.extra import ALL_COLUMNS
 
 P_ID0 = 50_000_000
 P_EXTRA = ["src_P_trace", "src_P_conn", "d_end1", "d_end2", "p_width_m", "p_straightness", "p_piece_len_m"]
-ALL_COLS = REBUILD_COLUMNS + PS.PH_COLS + P_EXTRA
+ALL_COLS = ALL_COLUMNS + PS.PH_COLS + P_EXTRA
 GROUPS = ["footpath", "estate_passage", "historic_passage", "stairs", "other"]
 RADIUS = config.locked()["nms_endpoint_distance_m"]
 
@@ -122,7 +122,7 @@ def prep_p(city="vienna", run="lb2024_z19"):
     lb, _ = CL.label_candidates(gdf, gaps, gl, P.walkable_osm(city), lab["position_tol_m"], lab["angle_deg"],
                                 config.locked()["match"]["matched_min_coverage"], config.locked()["match"]["partial_min_coverage"])
     import yaml
-    lk = yaml.safe_load((config.CONFIG_DIR / "rebuild_locked.yaml").read_text(encoding="utf-8"))
+    lk = yaml.safe_load((config.CONFIG_DIR / "test_districts.yaml").read_text(encoding="utf-8"))
     folds_doc = {"test_districts": lk["vienna"]["test_districts"], "folds": lk["vienna"]["folds"]}
     d = gpd.read_file(config.interim_dir(city) / "districts.gpkg")
     gap_area = gaps.set_index("gap_id")["district"].map(MS.district_to_area(folds_doc))
@@ -230,7 +230,7 @@ def cv(city="vienna", run="lb2024_z19"):
     pool = load_both(city, run, "fold")
     t(f"pool {len(pool['y']):,} (P {int((pool['src'] == 'P').sum()):,}); positives {int(pool['y'].sum())} "
       f"(P {int(pool['y'][pool['src'] == 'P'].sum())})")
-    map_cols = REBUILD_COLUMNS
+    map_cols = ALL_COLUMNS
     rows = []
     rng = np.random.default_rng(42)
     y_perm = pool["y"].copy()
@@ -289,7 +289,7 @@ def test(city="vienna", run="lb2024_z19"):
     runs = RT.guard("vienna_test_map_plus_photo_candidates", mid)
     base = {"random": RandomRanker(42).score(te["X"]),
             "logistic_regression": LogisticBaseline(42).fit(tr["X"].fillna(tr["X"].median()), tr["y"]).score(te["X"].fillna(tr["X"].median())),
-            "map_only_ranker": LGBMRanker(cfg, 42).fit(tr["X"][REBUILD_COLUMNS][ism], tr["y"][ism]).score(te["X"][REBUILD_COLUMNS])}
+            "map_only_ranker": LGBMRanker(cfg, 42).fit(tr["X"][ALL_COLUMNS][ism], tr["y"][ism]).score(te["X"][ALL_COLUMNS])}
     sel = np.ones(len(te["y"]), dtype=bool)
     res = {"model": evaluate(te, sel, s_model), **{k: evaluate(te, sel, s) for k, s in base.items()}}
     sb = base[v["strongest_baseline"]]

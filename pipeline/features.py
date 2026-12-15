@@ -6,18 +6,18 @@ from multiprocessing import Pool
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import shapely
 import yaml
 
-from missingpaths import config
-from missingpaths import pipeline as P
-from missingpaths.model import splits as MS
-from missingpaths.rebuild import common as C
+from core import config
+from core import stages as P
+from core.model import splits as MS
+from core import files as C
 
 W = {}
 
@@ -30,7 +30,7 @@ def t(msg):
 
 
 def lock():
-    return yaml.safe_load((config.CONFIG_DIR / "rebuild_locked.yaml").read_text(encoding="utf-8"))
+    return yaml.safe_load((config.CONFIG_DIR / "test_districts.yaml").read_text(encoding="utf-8"))
 
 
 def split(city):
@@ -64,15 +64,15 @@ def city_split(city):
 
 
 def init(city):
-    import missingpaths
-    from missingpaths.features.buildings import BuildingLayer
-    from missingpaths.features.context import ContextLayers
-    from missingpaths.features.network import NetworkLayer
-    from missingpaths.graph.candidates import EdgeIndex, GenParams, block_faces
-    from missingpaths.graph import walknet
-    from missingpaths.io import osm
-    from missingpaths.rebuild import osm_extra
-    from missingpaths.rebuild.features import ExtraLayers
+    import core
+    from core.features.buildings import BuildingLayer
+    from core.features.context import ContextLayers
+    from core.features.network import NetworkLayer
+    from core.graph.candidates import EdgeIndex, GenParams, block_faces
+    from core.graph import walknet
+    from core.io import osm
+    from core.io import osm_extra
+    from core.features.extra import ExtraLayers
     g = walknet.load_graph(P.graph_path(city, "original"))
     p = GenParams.from_config(config.params())
     eidx = EdgeIndex(g)
@@ -84,10 +84,10 @@ def init(city):
 
 
 def work(c: pd.DataFrame) -> pd.DataFrame:
-    from missingpaths.features.buildings import building_features
-    from missingpaths.features.context import context_features
-    from missingpaths.features.network import network_features
-    from missingpaths.rebuild.features import REBUILD_COLUMNS, extra_features
+    from core.features.buildings import building_features
+    from core.features.context import context_features
+    from core.features.network import network_features
+    from core.features.extra import ALL_COLUMNS, extra_features
     c = c.reset_index(drop=True)
     geoms = shapely.linestrings(c[["x1", "y1", "x2", "y2"]].to_numpy().reshape(-1, 2, 2))
     f = pd.concat([
@@ -95,13 +95,13 @@ def work(c: pd.DataFrame) -> pd.DataFrame:
         building_features(c, geoms, W["bld"], W["faces"]),
         context_features(geoms, W["ctx"]),
         extra_features(c, geoms, W["ex"]),
-    ], axis=1)[REBUILD_COLUMNS].astype(np.float32)
+    ], axis=1)[ALL_COLUMNS].astype(np.float32)
     f.index = c["cand_id"].to_numpy()
     return f
 
 
 def features(city, workers=3, chunk=60_000):
-    from missingpaths.rebuild.features import assert_clean
+    from core.features.extra import assert_clean
     cands = pd.read_parquet(C.interim(city) / "candidates.parquet", columns=None)
     cands = pd.DataFrame(cands.drop(columns="geometry"))
     sp = pd.read_parquet(C.interim(city) / "candidate_split.parquet")

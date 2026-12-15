@@ -5,23 +5,24 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import shapely
 
-from missingpaths import config
-from missingpaths import pipeline as P
-from missingpaths.graph import walknet
-from missingpaths.io import gip, osm
-from missingpaths.labels import build as labels_build
-from missingpaths.labels import micro
-from missingpaths.rebuild import common as C
-from missingpaths.rebuild import inventory as INV
-from missingpaths.rebuild import maps, osm_extra
-from missingpaths.rebuild import unjoined as UJ
+from core import config
+from core import stages as P
+from core.graph import walknet
+from core.io import gip, osm
+from core.labels import build as labels_build
+from core.labels import micro
+from core import files as C
+from core.labels import inventory as INV
+from core.output import maps
+from core.io import osm_extra
+from core.labels import unjoined as UJ
 
 P.tables_dir = lambda: C.tables()
 SEED = 42
@@ -84,7 +85,7 @@ def districts_or_city(city):
     p = config.interim_dir(city) / "districts.gpkg"
     if p.exists():
         return gpd.read_file(p)
-    from missingpaths.io import boundary
+    from core.io import boundary
     b = boundary.city_boundary(city).to_crs(config.metric_crs(city))
     return gpd.GeoDataFrame({"district": [city]}, geometry=b.geometry.to_numpy(), crs=b.crs)
 
@@ -276,7 +277,7 @@ def inventory(city):
     gaps.to_file(tmp, layer="unjoined_gaps", driver="GPKG")
     d.to_file(tmp, layer="districts", driver="GPKG")
     tmp.replace(out)
-    from missingpaths.rebuild import qgis
+    from core.output import qgis
     qgis.write_project(out.parent / f"{city}_inventory.qgs", out.name, [
         {"name": "real_gaps", "geom": "Line", "color": "215,48,31,255", "width": 1.4, "cat_attr": "group",
          "cats": {"footpath": "227,26,28,255", "estate_passage": "255,127,0,255", "historic_passage": "106,61,154,255",

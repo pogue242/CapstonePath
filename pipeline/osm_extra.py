@@ -5,10 +5,10 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
-from missingpaths.io import boundary
-from missingpaths.rebuild import osm_extra
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
+from core.io import boundary
+from core.io import osm_extra
 
 
 def main(city: str) -> None:

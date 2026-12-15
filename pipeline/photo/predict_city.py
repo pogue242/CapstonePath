@@ -8,7 +8,7 @@ import rasterio
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from pipeline.photo import photo_common as PC
 
 B = 16

@@ -9,12 +9,12 @@ import pandas as pd
 import shapely
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model1_ranker import rank as R
 from analysis.private_access_gaps import coverage as private_coverage, excluded_ways
 
-from missingpaths.rebuild import common as C
-from missingpaths.labels import confirmed
+from core import files as C
+from core.labels import confirmed
 
 RUN = "lb2024_z19"
 TEST = ("Favoriten", "Innere Stadt", "Mariahilf", "Simmering")
@@ -34,7 +34,7 @@ def main():
     sc = pd.read_parquet(C.interim("vienna") / f"test_scores_map_plus_photo_{RUN}.parquet").drop_duplicates(["cand_id", "src"])
     s = sc.set_index(["cand_id", "src"])["score"].reindex(pd.MultiIndex.from_arrays([ids, src])).to_numpy()
     s = np.nan_to_num(s.astype(float), nan=-1.0)
-    gaps = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "rebuild" / "vienna_gaps.gpkg")
+    gaps = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "pipeline" / "vienna_gaps.gpkg")
     clean = gaps[gaps["clean"] & gaps["district"].isin(TEST)].reset_index(drop=True)
     clean_ids = set(clean["gap_id"])
     y_old = pool["y"].astype(int)
@@ -112,7 +112,7 @@ def main():
 
 
 def log(out):
-    from missingpaths.runlog import log_run
+    from core.runlog import log_run
     for k in (50, 1000, 5000):
         b = out["by_k"][k]
         log_run("R_v2_errors", f"recall@{k}_confirmed", b["recall"], area="vienna", split="test_posthoc",

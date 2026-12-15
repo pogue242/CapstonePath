@@ -1,17 +1,11 @@
 seed: 42
 
-vienna_test_districts: ["Innere Stadt", "Neubau", "Favoriten", "Donaustadt"]
-test_district_backup_order: ["Leopoldstadt", "Margareten", "Landstraße"]
-min_test_features_per_stratum: 30
 split_buffer_m: 200
 
 strata:
   passage_historic_subnets: [307]
   passage_estate_subnets: [319, 320]
   station_subnets_excluded: [315, 12003, 318]
-
-transfer_area: [graz, salzburg, innsbruck]
-transfer_min_features: 150
 
 match:
   tol_m: 8

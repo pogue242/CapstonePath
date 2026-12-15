@@ -9,7 +9,7 @@ import pandas as pd
 from pyproj import Transformer
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import city_pools as N
 from models.model3_drawn_routes.city_pools import K, CI
 from experiments import cities_in_training as A
@@ -31,7 +31,7 @@ def main():
     te = N.vienna("test")
     areas = {"Vienna test districts": te, "Linz": N.city("linz")}
     secs = {c: N.sub(d, (d["role"] == "test") & ~d["in_buffer"]) for c, d in cs.items()}
-    filled = gpd.read_file(K.ROOT / "data" / "interim" / "vienna@261011" / "rebuild" / "filled_since_baseline.gpkg")
+    filled = gpd.read_file(K.ROOT / "data" / "interim" / "vienna@261011" / "pipeline" / "filled_since_baseline.gpkg")
     ids = set(filled["gap_id"])
     in_test = sorted(set(te["fid"][np.isin(te["fid"], list(ids))]))
     osm = {"filled_since_input_total": len(ids), "filled_in_test_districts_with_candidate": in_test, "models": {}}

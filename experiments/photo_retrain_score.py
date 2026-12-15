@@ -16,7 +16,7 @@ import rasterio
 import shapely
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import photo_drawing as P
 from pipeline.photo import photo_common as PC
 
@@ -43,7 +43,7 @@ def main(name, prob_dir, variant):
     sq = gpd.read_file(pdir / "squares.gpkg")
     ev = sq[sq["role"] == "eval"].reset_index(drop=True)
     mask = gpd.read_file(pdir / "mask_vectors.gpkg", layer="mask")
-    g = gpd.read_file(P.ROOT / "data" / "interim" / "vienna" / "rebuild" / "vienna_gaps.gpkg")
+    g = gpd.read_file(P.ROOT / "data" / "interim" / "vienna" / "pipeline" / "vienna_gaps.gpkg")
     g = g[g["clean"].astype(bool)]
     g = g.explode(index_parts=False)
     rng = np.random.default_rng(42)

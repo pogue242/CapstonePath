@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from pipeline.photo import photo_common as PC
 
 CROP = 256
@@ -116,7 +116,7 @@ def main(city="vienna", iters=4000):
         start = s["it"]
         rng = np.random.default_rng(42 + start)
         print(f"resumed at {start}", flush=True)
-    logf = PC.ROOT / "reports" / "rebuild" / "tables" / f"{city}_photo_train_log{('_' + PC.RUN) if PC.RUN else ''}.csv"
+    logf = PC.ROOT / "reports" / "pipeline" / "tables" / f"{city}_photo_train_log{('_' + PC.RUN) if PC.RUN else ''}.csv"
     new = not logf.exists()
     with open(logf, "a", newline="") as fh:
         w = csv.writer(fh)

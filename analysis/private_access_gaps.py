@@ -14,12 +14,12 @@ import pandas as pd
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths.geom import aligned_coverage
-from missingpaths.graph.walknet import ACCESS_NO, FOOT_NO
+sys.path.insert(0, str(ROOT))
+from core.geom import aligned_coverage
+from core.graph.walknet import ACCESS_NO, FOOT_NO
 
 INTERIM = ROOT / "data" / "interim" / "vienna"
-OUT = ROOT / "reports" / "rebuild" / "tables" / "vienna_gaps_private_access.json"
+OUT = ROOT / "reports" / "pipeline" / "tables" / "vienna_gaps_private_access.json"
 TOL, STEP, ANGLE = 8.0, 2.0, 35.0
 WASSERWIESE = ["gap_1949", "gap_2430"]
 
@@ -71,7 +71,7 @@ def log_run(rows):
 
 
 def main():
-    gaps = gpd.read_file(INTERIM / "rebuild" / "real_gaps.gpkg")
+    gaps = gpd.read_file(INTERIM / "pipeline" / "real_gaps.gpkg")
     lines = gpd.read_file(INTERIM / "osm_lines.gpkg")
     excl = excluded_ways(lines).to_crs(gaps.crs)
     print("OSM ways excluded only for access tags:", len(excl), excl["tag"].value_counts().head(6).to_dict())

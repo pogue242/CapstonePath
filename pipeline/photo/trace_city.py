@@ -13,7 +13,7 @@ from skimage.measure import label as cc_label
 from skimage.morphology import remove_small_objects, skeletonize
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from pipeline.photo import photo_common as PC
 
 CRS = "EPSG:31256"

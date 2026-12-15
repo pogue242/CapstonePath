@@ -5,22 +5,22 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import shapely
 import yaml
 
-from missingpaths import config
-from missingpaths import pipeline as P
-from missingpaths.graph import candidates as CG
-from missingpaths.graph import walknet
-from missingpaths.io import gip, osm
-from missingpaths.labels import candidates_label as CL
-from missingpaths.rebuild import common as C
-from missingpaths.rebuild import generators as GEN
+from core import config
+from core import stages as P
+from core.graph import candidates as CG
+from core.graph import walknet
+from core.io import gip, osm
+from core.labels import candidates_label as CL
+from core import files as C
+from core.graph import courtyards as GEN
 
 P.tables_dir = lambda: C.tables()
 
@@ -60,7 +60,7 @@ def generate(city):
     e = e.iloc[kept].reset_index(drop=True)
     t(f"E: raw {n_raw:,}, after dedupe {len(e):,}")
     stats = pd.concat([stats, pd.DataFrame([{"generator": "E", "raw": n_raw, "detour_ok": len(e)}])])
-    stats.to_csv(C.tables() / f"{city}_rebuild_generator_stats.csv", index=False)
+    stats.to_csv(C.tables() / f"{city}_candidate_generator_stats.csv", index=False)
     a = pd.DataFrame(abc.drop(columns="geometry"))
     a["gen_E"] = False
     a["free_end"] = 0
@@ -115,7 +115,7 @@ def label(city):
 def reach(city):
     lab = config.locked()["label"]
     pos_min = config.locked()["match"]["matched_min_coverage"]
-    lock = yaml.safe_load((config.CONFIG_DIR / "rebuild_locked.yaml").read_text(encoding="utf-8"))
+    lock = yaml.safe_load((config.CONFIG_DIR / "test_districts.yaml").read_text(encoding="utf-8"))
     test = set(lock["vienna"]["test_districts"])
     gaps = real_gaps(city)
     tg = gaps[~gaps["district"].isin(test) & gaps["district"].notna()].reset_index(drop=True)

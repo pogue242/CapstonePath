@@ -9,7 +9,7 @@ import pandas as pd
 import shapely
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from figures.split_maps import SPLIT, fix
 
 D = ROOT / "outputs" / "model2" / "data" / "cities"
@@ -30,7 +30,7 @@ def roles(city):
 
 def assign(city):
     d = roles(city)
-    c = pd.read_parquet(ROOT / "data" / "interim" / city / "rebuild" / "candidates.parquet",
+    c = pd.read_parquet(ROOT / "data" / "interim" / city / "pipeline" / "candidates.parquet",
                         columns=["cand_id", "x1", "y1", "x2", "y2"])
     mid = gpd.GeoDataFrame(c[["cand_id"]], geometry=shapely.points((c["x1"] + c["x2"]) / 2, (c["y1"] + c["y2"]) / 2),
                            crs=d.crs)
@@ -65,7 +65,7 @@ def main():
         out, d, min_d = assign(city)
         out.to_parquet(D / f"split_{city}.parquet", index=False)
         gaps = gpd.read_file(D / f"{city}_gaps.gpkg")
-        lab = pd.read_parquet(ROOT / "data" / "interim" / city / "rebuild" / "candidate_labels.parquet",
+        lab = pd.read_parquet(ROOT / "data" / "interim" / city / "pipeline" / "candidate_labels.parquet",
                               columns=["cand_id", "label", "feature_id"])
         clean = set(gaps.loc[gaps["clean"].astype(bool), "gap_id"])
         m = out.merge(lab, on="cand_id")

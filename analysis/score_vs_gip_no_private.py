@@ -7,10 +7,10 @@ import geopandas as gpd
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from analysis.private_access_gaps import coverage as private_coverage, excluded_ways
 
-T = ROOT / "reports" / "rebuild" / "tables"
+T = ROOT / "reports" / "pipeline" / "tables"
 TEST = ("Favoriten", "Innere Stadt", "Mariahilf", "Simmering")
 COVER = 0.3
 
@@ -19,7 +19,7 @@ def main():
     r = pd.read_csv(T / "vienna_v2_ranked.csv").sort_values("rank")
     st = pd.read_csv(T / "vienna_v2_score_vs_gip_picks.csv")[["rank", "gip_status"]]
     r = r.merge(st, on="rank")
-    gaps = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "rebuild" / "vienna_gaps.gpkg")
+    gaps = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "pipeline" / "vienna_gaps.gpkg")
     g = gaps[gaps["district"].isin(TEST)].reset_index(drop=True)
     lines = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "osm_lines.gpkg").to_crs(g.crs)
     priv = excluded_ways(lines)
@@ -49,7 +49,7 @@ def main():
     out["kept_gaps_by_group"] = keep_gaps["group"].value_counts().to_dict()
     (T / "vienna_v2_score_vs_gip_no_private.json").write_text(json.dumps(out, indent=1, default=int), encoding="utf-8")
     print(json.dumps(out, indent=1, default=int))
-    from missingpaths.runlog import log_run
+    from core.runlog import log_run
     for k in (500, 1000):
         b = out["by_k"][k]
         log_run("R_score_vs_gip_no_private", f"precision@{k}_gip_no_private", b["precision"], area="vienna",

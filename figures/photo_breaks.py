@@ -17,7 +17,7 @@ from pyproj import Transformer
 from scipy.ndimage import binary_dilation
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import photo_drawing as P
 from pipeline.photo import photo_common as PC
 
@@ -61,7 +61,7 @@ def main():
     pdir = PC.photo_dir("vienna")
     plan = PC.load_json(pdir / PC.SQUARES_PLAN)
     mask = gpd.read_file(pdir / "mask_vectors.gpkg", layer="mask")
-    gaps = gpd.read_file(P.ROOT / "data" / "interim" / "vienna" / "rebuild" / "vienna_gaps.gpkg").set_index("gap_id").to_crs(3857)
+    gaps = gpd.read_file(P.ROOT / "data" / "interim" / "vienna" / "pipeline" / "vienna_gaps.gpkg").set_index("gap_id").to_crs(3857)
     rows = looked_at().set_index("gap_id", drop=False)
     if mode == "all":
         out = Path(sys.argv[2])

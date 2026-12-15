@@ -5,8 +5,8 @@ import json
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 
 
 def main() -> None:
@@ -14,10 +14,10 @@ def main() -> None:
     ap.add_argument("step")
     ap.add_argument("city", nargs="?", default="vienna")
     a = ap.parse_args()
-    from missingpaths import pipeline as P
+    from core import stages as P
     s, c = a.step, a.city
     if s == "m0":
-        from missingpaths.tools import prepare_data
+        from core import setup_data as prepare_data
         res = prepare_data.main()
     elif s == "m1":
         res = P.m1_clip(c)

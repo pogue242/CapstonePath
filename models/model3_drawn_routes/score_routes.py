@@ -5,7 +5,7 @@ import numpy as np
 import shapely
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 
 
 COVER_MIN, ONPATH_MIN, ONPATH_TOL, COVER_TOL, STEP = 0.6, 0.8, 10.0, 8.0, 2.0
@@ -14,9 +14,9 @@ COVER_MIN, ONPATH_MIN, ONPATH_TOL, COVER_TOL, STEP = 0.6, 0.8, 10.0, 8.0, 2.0
 class Refs:
 
     def __init__(self, city):
-        import missingpaths
-        from missingpaths import pipeline as P
-        from missingpaths.io import gip
+        import core
+        from core import stages as P
+        from core.io import gip
         w = P.walkable_osm(city)
         g = gip.read_links(city)
         g = g[g["walkable"]].to_crs(w.crs)

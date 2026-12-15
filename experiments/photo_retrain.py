@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import photo_drawing as P
 from pipeline.photo import photo_common as PC
 from pipeline.photo import train as TS

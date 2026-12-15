@@ -9,11 +9,11 @@ import pandas as pd
 import shapely
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model1_ranker import rank as R
 from analysis.private_access_gaps import excluded_ways
-from missingpaths.rebuild import common as C
-from missingpaths.labels import confirmed
+from core import files as C
+from core.labels import confirmed
 
 OUT = ROOT / "outputs" / "model2" / "data"
 RUN = "lb2024_z19"
@@ -81,7 +81,7 @@ class CityOSM:
 
 
 def side_only():
-    crs = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "rebuild" / "vienna_gaps.gpkg", rows=1).crs
+    crs = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "pipeline" / "vienna_gaps.gpkg", rows=1).crs
     o = CityOSM("vienna", crs)
     for prefix in ("fold", "test"):
         f = pd.read_parquet(OUT / f"osm_features_{prefix}.parquet")
@@ -96,7 +96,7 @@ def side_only():
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    crs = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "rebuild" / "vienna_gaps.gpkg", rows=1).crs
+    crs = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "pipeline" / "vienna_gaps.gpkg", rows=1).crs
     lines = gpd.read_file(R.config.interim_dir("vienna") / "osm_lines.gpkg").to_crs(crs)
     ref_any = confirmed.mapped_lines("vienna")
     priv = excluded_ways(lines)

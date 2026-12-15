@@ -5,10 +5,10 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
-from missingpaths.labels import confirmed
-from missingpaths.rebuild import common as C
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
+from core.labels import confirmed
+from core import files as C
 
 
 def main(city):

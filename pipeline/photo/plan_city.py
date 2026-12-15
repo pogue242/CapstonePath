@@ -5,16 +5,16 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 import geopandas as gpd
 import numpy as np
 import shapely
 from pyproj import Transformer
 
-from missingpaths import config
-from missingpaths.imagery.tiles import merc_to_tile
-from missingpaths.rebuild import common as C
+from core import config
+from core.imagery.tiles import merc_to_tile
+from core import files as C
 
 
 def main(city="vienna", z=19, layer="lb2024"):

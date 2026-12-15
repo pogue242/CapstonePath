@@ -5,15 +5,16 @@ from datetime import datetime, timezone
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 import geopandas as gpd
 import pandas as pd
 import yaml
 
-from missingpaths import config
-from missingpaths.rebuild import common as C
-from missingpaths.rebuild import splits as S
+from core import config
+from core import files as C
+from core.model import test_districts as S
+from core.model.splits import greedy_folds
 
 REACH_TARGETS = {
     "footpath": 0.50, "estate_passage": 0.60, "historic_passage": 0.50, "stairs": 0.40, "other": 0.50, "all": 0.50,
@@ -22,7 +23,7 @@ HELD_OUT_CITIES = ["linz", "klagenfurt"]
 
 
 def main(city="vienna"):
-    path = config.CONFIG_DIR / "rebuild_locked.yaml"
+    path = config.CONFIG_DIR / "test_districts.yaml"
     if path.exists():
         raise FileExistsError(f"{path} already exists")
     gaps = gpd.read_file(C.interim(city) / "real_gaps.gpkg", layer="real_gaps")
@@ -32,9 +33,9 @@ def main(city="vienna"):
     chosen, top = S.choose_test_districts(counts, area)
     top.to_csv(C.tables() / f"{city}_test_district_candidates.csv", index=False)
     train = sorted(set(d["district"]) - set(chosen))
-    folds = S.greedy_folds(counts.loc[train].sum(axis=1), 5)
+    folds = greedy_folds(counts.loc[train].sum(axis=1), 5)
     doc = {
-        "note": "Test areas chosen with the fixed rule in src/missingpaths/rebuild/splits.py before any training. Each test area is scored once per final model.",
+        "note": "Test areas chosen with the fixed rule in core/model/test_districts.py before any training. Each test area is scored once per final model.",
         "written_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "seed": 42,
         "split_buffer_m": 200,

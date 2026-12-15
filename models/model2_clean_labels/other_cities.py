@@ -9,17 +9,17 @@ import pandas as pd
 import shapely
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model2_clean_labels import common as K
 from models.model2_clean_labels.common import R
 
-from missingpaths.model.baseline import LogisticBaseline, RandomRanker
-from missingpaths.model.train import LGBMRanker
-from missingpaths.rebuild.features import REBUILD_COLUMNS
+from core.model.baseline import LogisticBaseline, RandomRanker
+from core.model.train import LGBMRanker
+from core.features.extra import ALL_COLUMNS
 
 from models.model1_ranker import map_ranker as RR
 from models.model2_clean_labels.osm_features import CityOSM
-from missingpaths.labels import confirmed
+from core.labels import confirmed
 
 CITIES = ["linz", "klagenfurt", "graz", "salzburg", "innsbruck"]
 DONE = K.M2 / "results" / "cities.json"
@@ -61,14 +61,14 @@ def main():
         raise SystemExit("cities.json exists: each city is scored once only")
     final = json.loads((K.M2 / "results" / "cv_side_verdict.json").read_text(encoding="utf-8"))["final"]
     osm_cols = K.SIDE_COLS if final == "clean_osm_side" else K.OSM_COLS
-    new_cols = list(REBUILD_COLUMNS) + osm_cols
+    new_cols = list(ALL_COLUMNS) + osm_cols
     v = K.load("fold")
     m = v["src"] == "map"
     mc = m & ~v["contested"]
     X = v["X"]
     med = X[new_cols][mc].median()
     cfg = K.cfg()
-    models = {"old_map": (LGBMRanker(cfg, 42).fit(X[REBUILD_COLUMNS][m], v["y_old"][m]), list(REBUILD_COLUMNS)),
+    models = {"old_map": (LGBMRanker(cfg, 42).fit(X[ALL_COLUMNS][m], v["y_old"][m]), list(ALL_COLUMNS)),
               "new_map": (LGBMRanker(cfg, 42).fit(X[new_cols][mc], v["y_clean"][mc]), new_cols)}
     logit = LogisticBaseline(42).fit(X[new_cols][mc].fillna(med), v["y_clean"][mc])
     t(f"trained on Vienna map candidates ({int(m.sum()):,} rows); final OSM columns {osm_cols}")

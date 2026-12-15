@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import pool as Q
 from models.model3_drawn_routes import choose as V
 from models.model3_drawn_routes.pool import K, N
@@ -27,7 +27,7 @@ def main(run, draw, label):
     tr = Q.merge([Q.sub(v, ~v["contested"])]
                  + [Q.sub(d, np.isin(d["role"], ["train", "val"]) & ~d["in_buffer"] & ~d["contested"]) for d in cs.values()])
     model = N.WLGBM(cfg).fit(tr["X"], tr["y_clean"])
-    from missingpaths.model.baseline import LogisticBaseline, RandomRanker
+    from core.model.baseline import LogisticBaseline, RandomRanker
     med = tr["X"].median()
     logi = LogisticBaseline(N.SEED).fit(tr["X"].fillna(med), tr["y_clean"])
     V.t(f"new ranker trained on {len(tr['ids']):,} rows, {int(tr['y_clean'].sum())} positives")

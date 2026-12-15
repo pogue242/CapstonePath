@@ -7,16 +7,16 @@ from datetime import datetime, timezone
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 import numpy as np
 import pandas as pd
 
-from missingpaths import config
-from missingpaths.model import metrics
-from missingpaths.model.baseline import LogisticBaseline, RandomRanker
-from missingpaths.model.train import LGBMRanker
-from missingpaths.rebuild import common as C
+from core import config
+from core.model import metrics
+from core.model.baseline import LogisticBaseline, RandomRanker
+from core.model.train import LGBMRanker
+from core import files as C
 
 from models.model1_ranker import map_ranker as RR
 from models.model1_ranker import map_test as RT

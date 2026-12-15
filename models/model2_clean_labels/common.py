@@ -10,9 +10,9 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model1_ranker import rank as R
-from missingpaths.rebuild import common as C
+from core import files as C
 
 M2 = ROOT / "outputs" / "model2"
 RUN = "lb2024_z19"
@@ -28,7 +28,7 @@ def cfg():
 
 
 def gaps():
-    return gpd.read_file(ROOT / "data" / "interim" / "vienna" / "rebuild" / "vienna_gaps.gpkg")
+    return gpd.read_file(ROOT / "data" / "interim" / "vienna" / "pipeline" / "vienna_gaps.gpkg")
 
 
 def load(prefix):

@@ -7,11 +7,11 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model2_clean_labels import common as K
 from models.model2_clean_labels.common import R
 
-from missingpaths.model.train import LGBMRanker
+from core.model.train import LGBMRanker
 
 COLS = R.ALL_COLS + K.SIDE_COLS
 

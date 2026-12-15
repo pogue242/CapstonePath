@@ -12,7 +12,7 @@ import shapely
 from pyproj import Transformer
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import draw as RD
 
 
@@ -20,11 +20,11 @@ def main(run, out, n=12):
     n = int(n)
     r = gpd.read_file(ROOT / "outputs" / "model3" / "results" / f"smoke_routes_{run}.gpkg")
     sm = pd.read_csv(ROOT / "outputs" / "model3" / "results" / f"smoke_routes_{run}.csv")
-    gaps = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "rebuild" / "vienna_gaps.gpkg").set_index("gap_id")
+    gaps = gpd.read_file(ROOT / "data" / "interim" / "vienna" / "pipeline" / "vienna_gaps.gpkg").set_index("gap_id")
     import os
     pick = os.environ.get("IDX")
     pos = r.loc[[int(x) for x in pick.split(",")]] if pick else r[r["y_seg"] == 1].head(n)
-    field = RD.Field(ROOT / "data" / "interim" / "vienna" / "rebuild" / "photo" / "runs" / run)
+    field = RD.Field(ROOT / "data" / "interim" / "vienna" / "pipeline" / "photo" / "runs" / run)
     to = Transformer.from_crs(31256, 3857, always_xy=True)
     fig, axs = plt.subplots(3, (n + 2) // 3, figsize=(5 * ((n + 2) // 3), 15))
     for ax, (i, row) in zip(axs.flat, pos.iterrows()):

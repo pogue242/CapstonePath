@@ -13,9 +13,9 @@ from skimage.measure import label as cc_label
 from skimage.morphology import remove_small_objects, skeletonize
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from pipeline.photo import photo_common as PC
-from missingpaths.labels.candidates_label import feature_hits
+from core.labels.candidates_label import feature_hits
 
 CRS = "EPSG:31256"
 SCALE = 1.0 / np.cos(np.radians(48.2))
@@ -93,10 +93,10 @@ def main(city="vienna"):
         print(r.sq_id, len(rows), flush=True)
     pc = gpd.GeoDataFrame(rows, crs=CRS)
     pc.to_file(PC.run_dir(city) / "photo_candidates.gpkg", layer="photo_candidates", driver="GPKG")
-    gaps = gpd.read_file(root / "rebuild" / "real_gaps.gpkg", layer="real_gaps")
+    gaps = gpd.read_file(root / "pipeline" / "real_gaps.gpkg", layer="real_gaps")
     centre = gaps[gaps["gap_id"].isin(ev["centre_gap"].dropna())].reset_index(drop=True)
     inside = gaps[gaps.within(shapely.union_all(ev.geometry.to_numpy()))].reset_index(drop=True)
-    cands = gpd.read_parquet(root / "rebuild" / "candidates.parquet")
+    cands = gpd.read_parquet(root / "pipeline" / "candidates.parquet")
     out = []
     for setname, gs in (("centre_sample", centre), ("all_inside_eval_squares", inside)):
         near = np.unique(cands.sindex.query(gs.geometry.buffer(10), predicate="intersects")[1])
@@ -116,7 +116,7 @@ def main(city="vienna"):
                         "reach_photo_P": round(len(idx & reached_p) / max(n, 1), 3),
                         "reach_map_plus_photo": round(len(idx & (reached_map | reached_p)) / max(n, 1), 3)})
     df = pd.DataFrame(out)
-    df.to_csv(PC.ROOT / "reports" / "rebuild" / "tables" / f"{city}_reach_photo_eval{('_' + PC.RUN) if PC.RUN else ''}.csv", index=False)
+    df.to_csv(PC.ROOT / "reports" / "pipeline" / "tables" / f"{city}_reach_photo_eval{('_' + PC.RUN) if PC.RUN else ''}.csv", index=False)
     print(df.to_string(), flush=True)
     print(f"photo candidates: {pc['gen'].value_counts().to_dict() if len(pc) else 0}", flush=True)
     print("DONE", flush=True)

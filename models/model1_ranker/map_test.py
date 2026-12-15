@@ -8,20 +8,20 @@ from datetime import datetime, timezone
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 import numpy as np
 import pandas as pd
 
-from missingpaths import config
-from missingpaths.model import metrics
-from missingpaths.model.baseline import DetourRanker, LogisticBaseline, RandomRanker
-from missingpaths.model.train import LGBMRanker
-from missingpaths.rebuild import common as C
+from core import config
+from core.model import metrics
+from core.model.baseline import DetourRanker, LogisticBaseline, RandomRanker
+from core.model.train import LGBMRanker
+from core import files as C
 
 from models.model1_ranker import map_ranker as RR
 
-RUNS = config.reports_dir("rebuild") / "TEST_RUNS.json"
+RUNS = config.reports_dir("pipeline") / "TEST_RUNS.json"
 
 
 def committed(path) -> bool:
@@ -35,9 +35,9 @@ def committed(path) -> bool:
 
 
 def guard(area: str, model_id: str):
-    lk = config.CONFIG_DIR / "rebuild_locked.yaml"
+    lk = config.CONFIG_DIR / "test_districts.yaml"
     if not lk.exists() or not committed(lk):
-        raise RuntimeError("config/rebuild_locked.yaml must exist and be committed before any test scoring")
+        raise RuntimeError("config/test_districts.yaml must exist and be committed before any test scoring")
     runs = json.loads(RUNS.read_text(encoding="utf-8")) if RUNS.exists() else []
     if any(r["area"] == area and r["model_id"] == model_id for r in runs):
         raise RuntimeError(f"{area} already scored with model {model_id}; one shot only")
@@ -85,7 +85,7 @@ def score_map(city="vienna"):
            "strongest_baseline_by_cv": base, "results": out, "bootstrap_vs_baseline": boot, "success": succ,
            "test_pool": {"rows": int(len(test["y"])), "positives": int(test["y"].sum()),
                          "positives_by_group": pd.Series(test["group"][test["y"] == 1]).value_counts().to_dict()},
-           "note": "test areas chosen by the fixed rule in rebuild/splits.py"}
+           "note": "test areas chosen by the fixed rule in core/model/test_districts.py"}
     runs.append(rec)
     C.write_json(RUNS, runs)
     for name, r in out.items():
@@ -95,7 +95,7 @@ def score_map(city="vienna"):
 
 
 def score_map_history(city="vienna", tag="230101"):
-    from missingpaths.rebuild.features import REBUILD_COLUMNS
+    from core.features.extra import ALL_COLUMNS
     verdict = json.loads((C.tables() / f"{city}_ranker_cv_verdict.json").read_text(encoding="utf-8"))
     cfg = verdict["chosen_config"]
     train = RR.load_pool(city, "fold")
@@ -103,7 +103,7 @@ def score_map_history(city="vienna", tag="230101"):
     base = C.interim(city)
     hx = pd.read_parquet(base / f"history_{tag}_features.parquet")
     hm = pd.read_parquet(base / f"history_{tag}_meta.parquet").set_index("cand_id").loc[hx.index]
-    X = pd.concat([train["X"], hx[REBUILD_COLUMNS]], ignore_index=True)
+    X = pd.concat([train["X"], hx[ALL_COLUMNS]], ignore_index=True)
     y = np.r_[train["y"], (hm["label"] == "positive").astype(int).to_numpy()]
     model = LGBMRanker(cfg, 42).fit(X, y)
     mid = model_id(model, X.columns, {"cfg": cfg, "history": tag})

@@ -10,16 +10,16 @@ import shapely
 from pyproj import Transformer
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import draw as RD
 
 _W = {}
 
 
 def _init(city, run_dir):
-    import missingpaths
-    from missingpaths import pipeline as P
-    from missingpaths.io import osm
+    import core
+    from core import stages as P
+    from core.io import osm
     _W["field"] = RD.Field(Path(run_dir))
     _W["osm"] = RD.OsmLayers(P.walkable_osm(city), osm.read_polygons(city, "buildings"))
 
@@ -63,8 +63,8 @@ def draw_many(city, run_dir, ends, crs, workers=3, chunk=200):
 
 
 def label_routes(routes_wkb, gaps):
-    import missingpaths
-    from missingpaths.geom import aligned_coverage, explode_lines
+    import core
+    from core.geom import aligned_coverage, explode_lines
     n = len(routes_wkb)
     out = pd.DataFrame({"r_fid": [None] * n, "r_cov": 0.0, "r_y_any": 0, "r_y_clean": 0, "r_gap_cover": np.nan})
     ok = np.flatnonzero([w is not None for w in routes_wkb])

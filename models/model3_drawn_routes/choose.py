@@ -11,7 +11,7 @@ import pandas as pd
 import shapely
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import pool as Q
 from models.model3_drawn_routes.pool import K, N
 
@@ -30,7 +30,7 @@ def log(run, metric, value, split, note=""):
 
 
 def crs(city):
-    from missingpaths import config
+    from core import config
     return config.metric_crs(city)
 
 
@@ -95,7 +95,7 @@ def main(variant, run, draw="0", baselines="0"):
     t(f"ranker trained on {len(tr['ids']):,} rows, {int(tr['y_clean'].sum())} positives")
     methods = {"model": model}
     if baselines:
-        from missingpaths.model.baseline import LogisticBaseline, RandomRanker
+        from core.model.baseline import LogisticBaseline, RandomRanker
         med = tr["X"].median()
         methods["logistic"] = LogisticBaseline(N.SEED).fit(tr["X"].fillna(med), tr["y_clean"])
         methods["random"] = RandomRanker(N.SEED)

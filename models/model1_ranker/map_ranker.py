@@ -6,17 +6,17 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 import numpy as np
 import pandas as pd
 
-from missingpaths import config
-from missingpaths.model import metrics
-from missingpaths.model.baseline import DetourRanker, LogisticBaseline, RandomRanker
-from missingpaths.model.train import LGBMRanker
-from missingpaths.rebuild import common as C
-from missingpaths.rebuild.features import REBUILD_COLUMNS, assert_clean
+from core import config
+from core.model import metrics
+from core.model.baseline import DetourRanker, LogisticBaseline, RandomRanker
+from core.model.train import LGBMRanker
+from core import files as C
+from core.features.extra import ALL_COLUMNS, assert_clean
 
 CONFIGS = [
     {"num_leaves": 63, "learning_rate": 0.03, "n_estimators": 400, "min_child_samples": 100,
@@ -51,7 +51,7 @@ def load_pool(city, areas_prefix="fold", feature_cols=None):
     ids = ids[keep]
     pool = {
         "ids": ids.to_numpy(),
-        "X": X.loc[ids, feature_cols or REBUILD_COLUMNS],
+        "X": X.loc[ids, feature_cols or ALL_COLUMNS],
         "y": (lab.loc[ids, "label"] == "positive").to_numpy().astype(int),
         "fold": sp.loc[ids, "area"].astype(str).to_numpy(),
         "group": lab.loc[ids, "pos_cls"].fillna("").to_numpy(dtype=object),

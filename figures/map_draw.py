@@ -13,10 +13,10 @@ from PIL import Image
 from pyproj import Transformer
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 
 TILES, Z = ROOT / "data/raw/imagery/vienna/wien_ogd_lb2024", 19
-T = ROOT / "reports/rebuild/tables"
+T = ROOT / "reports/pipeline/tables"
 ORIGIN = 20037508.342789244
 SCALE = 1 / np.cos(np.radians(48.2))
 
@@ -44,7 +44,7 @@ class Layers:
         lines = gpd.read_file(ROOT / "data/interim/vienna/osm_lines.gpkg")
         priv = excluded_ways(lines)
         self.priv = priv[priv["tag"].isin(["access=private", "foot=private"])].to_crs(3857)
-        self.gaps = gpd.read_file(ROOT / "data/interim/vienna/rebuild/vienna_gaps.gpkg").set_index("gap_id").to_crs(3857)
+        self.gaps = gpd.read_file(ROOT / "data/interim/vienna/pipeline/vienna_gaps.gpkg").set_index("gap_id").to_crs(3857)
 
     def panel(self, ax, cx, cy, half_m, title, cand=None, gap_id=None, fs=11):
         half = half_m * SCALE

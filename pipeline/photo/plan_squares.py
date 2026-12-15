@@ -5,20 +5,20 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import shapely
 import yaml
 
-from missingpaths import config
-from missingpaths import pipeline as P
-from missingpaths.imagery.tiles import tiles_for_bbox
-from missingpaths.io import gip, osm
-from missingpaths.rebuild import common as C
-from missingpaths.rebuild import osm_extra
+from core import config
+from core import stages as P
+from core.imagery.tiles import tiles_for_bbox
+from core.io import gip, osm
+from core import files as C
+from core.io import osm_extra
 
 SQ = 160.0
 ZOOM = 20
@@ -36,7 +36,7 @@ def photo_dir(city):
 
 def main(city="vienna"):
     rng = np.random.default_rng(42)
-    lock = yaml.safe_load((config.CONFIG_DIR / "rebuild_locked.yaml").read_text(encoding="utf-8"))["vienna"]
+    lock = yaml.safe_load((config.CONFIG_DIR / "test_districts.yaml").read_text(encoding="utf-8"))["vienna"]
     folds = lock["folds"]
     set_of = {d: "test" for d in lock["test_districts"]}
     for f in ("fold_0", "fold_1", "fold_2"):

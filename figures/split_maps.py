@@ -50,7 +50,7 @@ def city_roles(city):
 
 
 def vienna_roles():
-    lk = yaml.safe_load((ROOT / "config" / "rebuild_locked.yaml").read_text(encoding="utf-8"))["vienna"]
+    lk = yaml.safe_load((ROOT / "config" / "test_districts.yaml").read_text(encoding="utf-8"))["vienna"]
     role = {d: "Test" for d in lk["test_districts"]}
     for f, ds in lk["folds"].items():
         for d in ds:

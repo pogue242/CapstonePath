@@ -13,7 +13,7 @@ from matplotlib.colors import hsv_to_rgb
 from pyproj import Transformer
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import pool as Q
 from models.model3_drawn_routes import draw as RD
 from models.model3_drawn_routes import score_routes as RS
@@ -72,8 +72,8 @@ def main(gap_id="gap_1890", half=110):
     here = top[inside].copy()
     here_lines = segm[inside]
     best = here.iloc[0]
-    from missingpaths import pipeline as P
-    from missingpaths.io import osm
+    from core import stages as P
+    from core.io import osm
     layers = RD.OsmLayers(P.walkable_osm("vienna"), osm.read_polygons("vienna", "buildings"))
     a = to.transform(best.x1, best.y1)
     b = to.transform(best.x2, best.y2)

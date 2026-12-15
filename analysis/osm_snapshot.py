@@ -5,9 +5,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
-from missingpaths import setup_environment
-from missingpaths import config
+sys.path.insert(0, str(ROOT))
+from core import setup_environment
+from core import config
 
 ROOT = config.ROOT
 CITY = "vienna"
@@ -22,14 +22,14 @@ def patch(tag: str):
         p.mkdir(parents=True, exist_ok=True)
         return p
 
-    snap = ROOT / "reports" / "rebuild" / f"snapshot_{tag}"
+    snap = ROOT / "reports" / "pipeline" / f"snapshot_{tag}"
 
     def reports_dir(*sub):
         if sub and sub[0] in ("inventory", "figures"):
             p = snap.joinpath(*sub)
             p.mkdir(parents=True, exist_ok=True)
             return p
-        if sub[:1] == ("rebuild",):
+        if sub[:1] == ("pipeline",):
             p = snap.joinpath(*sub[1:]) if len(sub) > 1 else snap
             p.mkdir(parents=True, exist_ok=True)
             return p
@@ -39,7 +39,7 @@ def patch(tag: str):
     config.reports_dir = reports_dir
     fresh = ROOT / "data" / "raw" / "osm_fresh" / f"austria-{tag}.osm.pbf"
     config.osm_pbf_for = lambda city_key: fresh
-    from missingpaths.rebuild import common as C
+    from core import files as C
     C.figures = lambda: reports_dir("figures")
     src = base_interim(CITY)
     dst = interim_dir(CITY)
@@ -52,10 +52,10 @@ def patch(tag: str):
 def run(tag):
     snap, _, _ = patch(tag)
     from pipeline import missing_paths as S
-    from missingpaths import pipeline as P
-    from missingpaths.io import boundary
-    from missingpaths.rebuild import common as C
-    from missingpaths.rebuild import osm_extra
+    from core import stages as P
+    from core.io import boundary
+    from core import files as C
+    from core.io import osm_extra
     P.tables_dir = lambda: C.tables()
     P.m1_clip(CITY)
     b = boundary.city_boundary(CITY)
@@ -75,11 +75,11 @@ def compare(tag):
     import geopandas as gpd
     import numpy as np
     import pandas as pd
-    from missingpaths.rebuild import common as C
-    from missingpaths.rebuild import inventory as INV
-    old_i = ROOT / "data" / "interim" / CITY / "rebuild"
-    new_i = ROOT / "data" / "interim" / f"{CITY}@{tag}" / "rebuild"
-    out = ROOT / "reports" / "rebuild" / f"snapshot_{tag}"
+    from core import files as C
+    from core.labels import inventory as INV
+    old_i = ROOT / "data" / "interim" / CITY / "pipeline"
+    new_i = ROOT / "data" / "interim" / f"{CITY}@{tag}" / "pipeline"
+    out = ROOT / "reports" / "pipeline" / f"snapshot_{tag}"
     a = pd.read_parquet(old_i / "inventory_links.parquet")
     b = pd.read_parquet(new_i / "inventory_links.parquet")
     assert len(a) == len(b) and (a["object_id"].to_numpy() == b["object_id"].to_numpy()).all(), "GIP links differ"
@@ -87,7 +87,7 @@ def compare(tag):
     trans.to_csv(out / "link_class_transitions.csv")
     g0 = gpd.read_file(old_i / "real_gaps.gpkg", layer="real_gaps")
     g1 = gpd.read_file(new_i / "real_gaps.gpkg", layer="real_gaps")
-    import missingpaths.pipeline as P
+    import core.stages as P
     patch(tag)
     ways_new = P.walkable_osm(CITY)
     cov = INV.coverage(g0.geometry.to_numpy(), ways_new.geometry.to_numpy(), 8, 35, 2)

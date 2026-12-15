@@ -10,7 +10,7 @@ from rasterio.features import rasterize
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from pipeline.photo import photo_common as PC
 
 
@@ -58,7 +58,7 @@ def main(city="vienna", roles="eval,test", plan_file=None, squares_layer="square
         print(r.sq_id, r.role, row.get("inter", ""), row.get("union", ""), flush=True)
     df = pd.DataFrame(rows)
     tag = plan_file.replace(".json", "")
-    df.to_csv(PC.ROOT / "reports" / "rebuild" / "tables" / f"{city}_photo_infer_{tag}{('_' + PC.RUN) if PC.RUN else ''}.csv", index=False)
+    df.to_csv(PC.ROOT / "reports" / "pipeline" / "tables" / f"{city}_photo_infer_{tag}{('_' + PC.RUN) if PC.RUN else ''}.csv", index=False)
     if "union" in df:
         ok = df[df["status"] == "ok"]
         for role, g in ok.groupby("role"):

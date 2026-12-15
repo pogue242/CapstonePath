@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 from models.model3_drawn_routes import city_pools as N
 from models.model3_drawn_routes.city_pools import K, CI
 
@@ -128,7 +128,7 @@ def test():
     vm = v["src"] == "map"
     vmc = vm & ~v["contested"]
     m_model2_map = N.WLGBM(cfg).fit(v["X"][N.MAP_NEW][vmc], v["y_clean"][vmc])
-    m_model1_map = N.WLGBM(cfg).fit(v["X"][list(CI.REBUILD_COLUMNS)][vm], v["y_old"][vm])
+    m_model1_map = N.WLGBM(cfg).fit(v["X"][list(CI.ALL_COLUMNS)][vm], v["y_old"][vm])
     N.t(f"final cities model ({chosen}) on {len(y):,} rows; comparators refitted")
     te = N.vienna("test")
     areas = {"vienna_test": te, "linz": N.city("linz")}
@@ -140,7 +140,7 @@ def test():
         is_v = a == "vienna_test"
         s = {"cities model": new.score(p["X"][N.NEW]),
              "Model 2": m_model2.score(p["X"][N.NEW]) if is_v else m_model2_map.score(p["X"][N.MAP_NEW]),
-             "Model 1": m_model1.score(p["X"][N.OLD]) if is_v else m_model1_map.score(p["X"][list(CI.REBUILD_COLUMNS)]),
+             "Model 1": m_model1.score(p["X"][N.OLD]) if is_v else m_model1_map.score(p["X"][list(CI.ALL_COLUMNS)]),
              "logistic, pooled": logit.score(p["X"][N.NEW].fillna(med)),
              "random": CI.RandomRanker(N.SEED).score(p["X"])}
         out["areas"][a] = {}
